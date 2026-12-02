@@ -227,28 +227,23 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 		}
 	}
-	var channel *model.Channel
-	var err error
-	selectGroup := param.TokenGroup
-	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 	filters := channelSelectionFilters(param.Ctx, param.RequestPath)
 	if param.TokenGroup == "auto" {
+		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
 		if len(autoGroups) == 0 {
-			return nil, selectGroup, errors.New("auto groups is not enabled")
+			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
 		}
 
-		// startGroupIndex: the group index to start searching from
-		// startGroupIndex: 开始搜索的分组索引
 		startGroupIndex := 0
 		crossGroupRetry := common.GetContextKeyBool(param.Ctx, constant.ContextKeyTokenCrossGroupRetry)
-
 		if lastGroupIndex, exists := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex); exists {
 			if idx, ok := lastGroupIndex.(int); ok {
 				startGroupIndex = idx
 			}
 		}
-
+		// A later group can still serve the model after an earlier lookup fails.
+		var lookupErr error
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
 			groupRetry := param.GetRetry()
@@ -256,14 +251,13 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				groupRetry = 0
 				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
 			}
-			retrySelection := false
-			channel, retrySelection, _ = param.selectRetryChannel(autoGroup, filters)
+			channel, retrySelection, groupErr := param.selectRetryChannel(autoGroup, filters)
 			if !retrySelection {
 				priorityRetry, skippedPriority := param.getPriorityRetry(autoGroup)
 				if i > startGroupIndex {
 					priorityRetry = 0
 				}
-				channel, _ = model.GetRandomSatisfiedChannelSkippingPriorityAndChannels(
+				channel, groupErr = model.GetRandomSatisfiedChannelSkippingPriorityAndChannels(
 					autoGroup,
 					param.ModelName,
 					priorityRetry,
@@ -273,8 +267,10 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				)
 			}
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, retry: %d", autoGroup, param.GetRetry())
-
-			if channel == nil {
+			if groupErr != nil {
+				lookupErr = groupErr
+			}
+			if groupErr != nil || channel == nil {
 				logger.LogDebug(param.Ctx, "No untried channel in group %s for model %s, trying next group", autoGroup, param.ModelName)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
@@ -283,7 +279,6 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				continue
 			}
 			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
-			selectGroup = autoGroup
 			logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
 
 			if crossGroupRetry && groupRetry >= common.RetryTimes {
@@ -295,20 +290,20 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			} else {
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
 			}
-			break
+			return channel, autoGroup, nil
 		}
-	} else {
-		var retrySelection bool
-		channel, retrySelection, err = param.selectRetryChannel(param.TokenGroup, filters)
-		if !retrySelection {
-			priorityRetry, skippedPriority := param.getPriorityRetry(param.TokenGroup)
-			channel, err = model.GetRandomSatisfiedChannelSkippingPriorityAndChannels(param.TokenGroup, param.ModelName, priorityRetry, filters, skippedPriority, param.failedChannelIDs)
-		}
-		if err != nil {
-			return nil, param.TokenGroup, err
-		}
+		return nil, param.TokenGroup, lookupErr
 	}
-	return channel, selectGroup, nil
+
+	channel, retrySelection, err := param.selectRetryChannel(param.TokenGroup, filters)
+	if !retrySelection {
+		priorityRetry, skippedPriority := param.getPriorityRetry(param.TokenGroup)
+		channel, err = model.GetRandomSatisfiedChannelSkippingPriorityAndChannels(param.TokenGroup, param.ModelName, priorityRetry, filters, skippedPriority, param.failedChannelIDs)
+	}
+	if err != nil {
+		return nil, param.TokenGroup, err
+	}
+	return channel, param.TokenGroup, nil
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {
@@ -388,8 +383,7 @@ type ChannelSelectError struct {
 	// FilterKind and Channel identify a candidate rejected by request filters.
 	FilterKind dto.ChannelFilterKind
 	Channel    *model.Channel
-	// NoAvailableChannel marks the "no channel for this group and model"
-	// outcome so the distributor can name the claiming task plugin.
+	// NoAvailableChannel lets the distributor log any plugins claiming the model.
 	NoAvailableChannel bool
 }
 
@@ -471,7 +465,15 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 
 	if channel == nil {
 		var err error
+		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		if channel == nil && err == nil {
+			groups := []string{usingGroup}
+			if usingGroup == "auto" {
+				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+			}
+			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+		}
 		if err != nil {
 			showGroup := usingGroup
 			if usingGroup == "auto" {
@@ -483,8 +485,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 		}
 		if channel == nil {
+			status, messageID := http.StatusNotFound, i18n.MsgDistributorModelNotFound
+			if configured {
+				status, messageID = http.StatusServiceUnavailable, i18n.MsgDistributorNoAvailableChannel
+			}
 			return nil, selectGroup, &ChannelSelectError{
-				StatusCode: http.StatusServiceUnavailable, Code: types.ErrorCodeModelNotFound, MessageID: i18n.MsgDistributorNoAvailableChannel,
+				StatusCode: status, Code: types.ErrorCodeModelNotFound, MessageID: messageID,
 				Params: map[string]any{"Group": usingGroup, "Model": modelName}, NoAvailableChannel: true,
 			}
 		}
