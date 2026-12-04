@@ -338,7 +338,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	if (channelType == constant.ChannelTypeAdvancedCustom || providerPlugin) &&
 		!channelMeta.ChannelSetting.PassThroughBodyEnabled &&
 		c.Request != nil && c.Request.URL != nil {
-		route, matched := channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(c.Request.URL.Path, info.OriginModelName)
+		route, matched := channelMeta.ChannelOtherSettings.AdvancedCustom.MatchPathForModel(common.NormalizeRelayPath(c.Request.URL.Path), info.OriginModelName)
 		if matched && route.PassThroughBodyEnabled {
 			channelMeta.ChannelSetting.PassThroughBodyEnabled = true
 		}
@@ -1025,6 +1025,10 @@ func (info *RelayInfo) BeginAttempt() {
 	info.AttemptStartTime = time.Now()
 	info.FirstResponseTime = time.Time{}
 	info.isFirstResponse = true
+}
+
+func (info *RelayInfo) IsFirstResponsePending() bool {
+	return info != nil && info.isFirstResponse
 }
 
 func (info *RelayInfo) SetFirstResponseTime() {
