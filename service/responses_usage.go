@@ -22,6 +22,8 @@ type ResponsesUsageAccumulator struct {
 	imageCounter   relaycommon.ImageGenerationCallCounter
 	imageCommitted bool
 	started        bool
+	sawBareError   bool
+	bareErrorCode  string
 	finished       bool
 }
 
@@ -39,9 +41,13 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		a.info.ObserveResponseModel(event.Response.Model)
 	}
 	a.started = true
+	if event.Type == "error" {
+		a.sawBareError = true
+		a.bareErrorCode = event.Code
+	}
 	ObserveResponsesOutcome(a.info, event)
 	switch event.Type {
-	case "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+	case "response.error", "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 		if event.Response != nil {
 			ApplyResponsesUsage(a.usage, event.Response.Usage)
 			if a.outputText.Len() == 0 {
@@ -96,21 +102,31 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		a.imageCounter.Commit(a.info)
 		a.imageCommitted = true
 	}
+	if a.sawBareError && a.info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeUnknown) {
+		a.info.StreamStatus.MarkFailed(a.bareErrorCode, "", 0)
+	}
 	if a.usage.CompletionTokens == 0 {
 		if output := a.outputText.String(); output != "" {
 			a.usage.CompletionTokens = tokenkit.Count(a.info.GetUpstreamModelName(), output)
+			a.usage.UsageSource = "local"
 		}
 	}
 	// Upstream bills the prompt as soon as it starts generating, so a stream
 	// that produced any event but no usage still owes its input tokens unless
 	// upstream reported an explicit failure.
-	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
+	terminalSeen := a.info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeUnknown)
+	billsPrompt := a.usage.CompletionTokens != 0 ||
+		(a.started && !a.info.StreamStatus.ResponseFailed() && (!a.sawBareError || terminalSeen))
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
+		a.usage.UsageSource = "local"
 	}
 	a.usage.TotalTokens = a.usage.PromptTokens + a.usage.CompletionTokens
 	if a.usage.BillingUsage != nil {
 		a.usage.BillingUsage = dto.CloneBillingUsageWithEstimatedCompletion(a.usage.BillingUsage, a.usage.CompletionTokens)
+		if a.usage.UsageSource == "local" {
+			a.usage.BillingUsage.Estimated = true
+		}
 	}
 	return a.usage
 }
@@ -127,7 +143,7 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 		_ = common.Unmarshal(event.Response.Status, &responseStatus)
 	}
 	switch {
-	case event.Type == "error" || event.Type == "response.failed" || event.Type == "response.error" || responseStatus == "failed":
+	case event.Type == "response.failed" || event.Type == "response.error" || responseStatus == "failed":
 		code, errorType := event.Code, ""
 		if event.Response != nil {
 			if oaiErr := event.Response.GetOpenAIError(); oaiErr != nil {

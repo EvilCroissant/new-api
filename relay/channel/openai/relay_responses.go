@@ -85,19 +85,27 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Error(err)
 			return
 		}
+		if streamResponse.Type == "" {
+			streamResponse.Type = sr.EventType()
+		}
 		if streamResponse.Response != nil {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
 		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
-			sr.Stop(err)
-			return
+		if !sr.DownstreamUnavailable() {
+			if err := helper.ResponseChunkData(c, streamResponse, data); err != nil && !sr.DownstreamUnavailable() {
+				sr.Stop(err)
+				return
+			}
 		}
-		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
-			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
-			sr.Done()
+		if outcome := info.StreamStatus.ResponseOutcome(); outcome != "" && streamResponse.Type != "error" {
+			if outcome == string(relaycommon.ResponseOutcomeCompleted) && !sr.DownstreamUnavailable() {
+				sr.Done()
+			} else {
+				sr.Stop(nil)
+			}
 		}
-	})
+	}, helper.WithClientDisconnectDrain())
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()

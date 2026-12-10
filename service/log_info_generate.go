@@ -192,7 +192,9 @@ func appendStreamStatus(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, othe
 	status := "ok"
 	outcome := ss.OutcomeSnapshot()
 	upstreamDetails := ss.UpstreamErrorDetails()
-	missingTerminal := outcome.ExpectsTerminal && outcome.Response == relaycommon.ResponseOutcomeUnknown && outcome.EndReason == relaycommon.StreamEndReasonEOF
+	diagnostics := ss.DiagnosticsSnapshot()
+	missingTerminal := outcome.ExpectsTerminal && outcome.Response == relaycommon.ResponseOutcomeUnknown &&
+		(outcome.EndReason == relaycommon.StreamEndReasonEOF || diagnostics.UpstreamEOF)
 	requestActive := ctx == nil || ctx.Request == nil || ctx.Request.Context().Err() == nil
 	// Classify transport failures for display only. Keep real upstream details
 	// authoritative, and do not mutate the outcome used by routing or billing.
@@ -228,6 +230,19 @@ func appendStreamStatus(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, othe
 	streamInfo := map[string]any{
 		"status":     status,
 		"end_reason": string(ss.EndReason),
+	}
+	if diagnostics.UpstreamIdleTimeout {
+		streamInfo["upstream_idle_timeout"] = true
+	}
+	if diagnostics.UpstreamDrainTimeout {
+		streamInfo["upstream_drain_timeout"] = true
+	}
+	if diagnostics.UpstreamEOF {
+		streamInfo["upstream_end_reason"] = string(relaycommon.StreamEndReasonEOF)
+	}
+	if diagnostics.UpstreamReadError != nil {
+		streamInfo["upstream_end_reason"] = string(relaycommon.StreamEndReasonScannerErr)
+		streamInfo["upstream_read_error"] = common.LocalLogPreview(common.MaskSensitiveInfo(diagnostics.UpstreamReadError.Error(), common.UpstreamAddresses(ctx)...))
 	}
 	if upstreamDetails != nil {
 		streamInfo["upstream_error_details"] = upstreamDetails

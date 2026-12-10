@@ -53,6 +53,15 @@ func TestStreamStatus_CaptureStructuredUpstreamError(t *testing.T) {
 	}
 }
 
+func TestStreamStatus_TerminalSSEErrorOverridesPreliminaryErrorEvent(t *testing.T) {
+	status := NewStreamStatus()
+	status.CaptureUpstreamSSEError(`{"type":"error","code":"upstream_warning","message":"generation is still running"}`, "")
+	status.CaptureUpstreamSSEError(`{"response":{"status":"failed","error":{"code":"incomplete_stream","message":"Upstream ended early"}}}`, "response.failed")
+	status.CaptureUpstreamSSEError(`{"type":"error","code":"late_diagnostic"}`, "error")
+
+	assert.Equal(t, &UpstreamErrorDetails{Code: "incomplete_stream", Message: "Upstream ended early"}, status.UpstreamErrorDetails())
+}
+
 func TestStreamStatus_UpstreamErrorFieldsAreMaskedAndBounded(t *testing.T) {
 	t.Parallel()
 	s := NewStreamStatus()

@@ -26,7 +26,7 @@ func effectiveBillingUsage(usage *dto.Usage) *dto.Usage {
 func usageBillingPathForLog(isLocalCountTokens bool, usage *dto.Usage) string {
 	effectiveUsage, ok := usageFromBillingUsage(usage)
 	if !ok {
-		if isLocalCountTokens {
+		if isLocalCountTokens || usage != nil && usage.UsageSource == "local" {
 			return usageBillingPathLocal
 		}
 		return usageBillingPathUpstream

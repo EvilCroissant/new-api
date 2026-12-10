@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -843,6 +844,88 @@ func TestStreamScannerHandler_PreservesAlreadyReadErrorOnCancel(t *testing.T) {
 			assert.True(t, body.closed.Load(), "must close upstream on cancellation")
 		})
 	}
+}
+
+func TestStreamDrainTimeoutConfiguration(t *testing.T) {
+	previousStreamingTimeout, previousDrainTimeout := constant.StreamingTimeout, constant.StreamDrainTimeout
+	t.Cleanup(func() {
+		constant.StreamingTimeout, constant.StreamDrainTimeout = previousStreamingTimeout, previousDrainTimeout
+	})
+
+	constant.StreamingTimeout, constant.StreamDrainTimeout = 4, 9
+	assert.Equal(t, 4*time.Second, StreamDrainTimeout(), "the streaming timeout caps the response-header wait")
+	constant.StreamDrainTimeout = 2
+	assert.Equal(t, 2*time.Second, StreamDrainTimeout())
+	constant.StreamDrainTimeout = 0
+	assert.Zero(t, StreamDrainTimeout(), "zero disables post-disconnect collection")
+}
+
+func TestStreamDrainTimeoutZeroCancelsUpstreamImmediately(t *testing.T) {
+	previousStreamingTimeout, previousDrainTimeout := constant.StreamingTimeout, constant.StreamDrainTimeout
+	constant.StreamingTimeout, constant.StreamDrainTimeout = 10, 0
+	t.Cleanup(func() {
+		constant.StreamingTimeout, constant.StreamDrainTimeout = previousStreamingTimeout, previousDrainTimeout
+	})
+
+	client, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+	upstream, release := NewStreamUpstreamContext(client, client, client)
+	defer release()
+	cancelClient()
+	select {
+	case <-upstream.Done():
+		assert.ErrorIs(t, context.Cause(upstream), context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("zero drain timeout did not cancel the upstream request")
+	}
+}
+
+func TestStreamScannerDispatchesCompleteSSEFramesWithEventType(t *testing.T) {
+	sse := "event: response.failed\n" +
+		"data: {\"response\":{\n" +
+		"data: \"status\":\"failed\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n"
+	for _, disconnected := range []bool{false, true} {
+		t.Run(map[bool]string{false: "connected", true: "after_disconnect"}[disconnected], func(t *testing.T) {
+			contextValue, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			c, resp, info := setupStreamTest(t, strings.NewReader(sse))
+			c.Request = c.Request.WithContext(contextValue)
+			common.SetContextKey(c, constant.ContextKeyRelayClientContext, contextValue)
+			if disconnected {
+				cancel()
+			}
+
+			var received []string
+			var eventTypes []string
+			StreamScannerHandler(c, resp, info, func(data string, result *StreamResult) {
+				received = append(received, data)
+				eventTypes = append(eventTypes, result.EventType())
+			}, WithClientDisconnectDrain())
+
+			require.Len(t, received, 1)
+			assert.Contains(t, received[0], "\n\"status\":\"failed\"")
+			assert.Equal(t, []string{"response.failed"}, eventTypes)
+		})
+	}
+}
+
+func TestStreamScannerClassifiesAttemptCancellationSeparately(t *testing.T) {
+	clientContext, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+	attemptContext, cancelAttempt := context.WithCancel(clientContext)
+	body := &cancelOnRead{Reader: strings.NewReader("data: {\"type\":\"response.created\"}\n\n"), cancel: cancelAttempt}
+	c, resp, info := setupStreamTest(t, body)
+	resp.Body = body
+	c.Request = c.Request.WithContext(attemptContext)
+	common.SetContextKey(c, constant.ContextKeyRelayClientContext, clientContext)
+	info.DisablePing = true
+
+	var received atomic.Int64
+	StreamScannerHandler(c, resp, info, func(string, *StreamResult) { received.Add(1) }, WithClientDisconnectDrain())
+
+	assert.NoError(t, clientContext.Err())
+	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, info.StreamStatus.EndReason)
+	assert.Zero(t, received.Load(), "a canceled attempt must not be mistaken for a client disconnect and drained")
 }
 
 func TestStreamScannerHandlerNamedErrorsReachLog(t *testing.T) {

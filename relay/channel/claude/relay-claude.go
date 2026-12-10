@@ -86,12 +86,15 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 	return relayconvert.FormatClaudeResponseInfo(claudeResponse, oaiResponse, claudeInfo)
 }
 
-func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string) *types.NewAPIError {
+func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, data string, sseEventType ...string) *types.NewAPIError {
 	var claudeResponse dto.ClaudeResponse
 	err := common.UnmarshalJsonStr(data, &claudeResponse)
 	if err != nil {
 		common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
+	}
+	if claudeResponse.Type == "" && len(sseEventType) > 0 {
+		claudeResponse.Type = sseEventType[0]
 	}
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
@@ -107,6 +110,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	if claudeResponse.Type == "message_stop" {
 		info.StreamStatus.MarkCompleted()
+	}
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
+		countClaudeStreamBillableTools(info, &claudeResponse)
+		return nil
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
@@ -274,6 +282,9 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 
 func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
 	completeClaudeStreamUsage(c, info, claudeInfo)
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		return
+	}
 
 	if info.RelayFormat == types.RelayFormatClaude {
 		//
@@ -312,6 +323,11 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 func HandleStartedStreamError(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, started bool, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
 	if !started {
 		return nil, streamErr
+	}
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		completeClaudeStreamUsage(c, info, claudeInfo)
+		return claudeInfo.Usage, nil
 	}
 	if claudeInfo.ResponseText.Len() == 0 {
 		types.ErrOptionWithSkipRetry()(streamErr)
@@ -367,13 +383,20 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	var err *types.NewAPIError
 	started := false
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-		err = HandleStreamResponseData(c, info, claudeInfo, data)
+		err = HandleStreamResponseData(c, info, claudeInfo, data, sr.EventType())
 		if err != nil {
 			sr.Stop(err)
 			return
 		}
 		started = true
-	})
+		if info.StreamStatus.ResponseOutcome() != "" {
+			if sr.DownstreamUnavailable() {
+				sr.Stop(nil)
+			} else {
+				sr.Done()
+			}
+		}
+	}, helper.WithClientDisconnectDrain())
 	info.StreamStatus.RequireTerminal()
 	if err != nil {
 		return HandleStartedStreamError(c, info, claudeInfo, started, err)

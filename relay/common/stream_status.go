@@ -49,13 +49,59 @@ type StreamStatus struct {
 	Errors     []StreamErrorEntry
 	ErrorCount int
 
-	response         ResponseOutcome
-	errorCode        string
-	errorType        string
-	errorStatus      int
-	incompleteReason string
-	expectsTerminal  bool
-	upstreamError    *UpstreamErrorDetails
+	response              ResponseOutcome
+	errorCode             string
+	errorType             string
+	errorStatus           int
+	incompleteReason      string
+	expectsTerminal       bool
+	upstreamError         *UpstreamErrorDetails
+	terminalUpstreamError bool
+	upstreamEOF           bool
+	upstreamReadError     error
+	upstreamIdleTimeout   bool
+	upstreamDrainTimeout  bool
+}
+
+// StreamDiagnostics retains upstream transport facts after a client disconnect.
+type StreamDiagnostics struct {
+	UpstreamEOF          bool
+	UpstreamReadError    error
+	UpstreamIdleTimeout  bool
+	UpstreamDrainTimeout bool
+}
+
+func (s *StreamStatus) RecordUpstreamReadEnd(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.upstreamEOF = true
+	} else {
+		s.upstreamReadError = err
+	}
+}
+
+func (s *StreamStatus) MarkUpstreamIdleTimeout() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upstreamIdleTimeout = true
+}
+
+func (s *StreamStatus) MarkUpstreamDrainTimeout() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upstreamDrainTimeout = true
+}
+
+func (s *StreamStatus) DiagnosticsSnapshot() StreamDiagnostics {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return StreamDiagnostics{
+		UpstreamEOF:          s.upstreamEOF,
+		UpstreamReadError:    s.upstreamReadError,
+		UpstreamIdleTimeout:  s.upstreamIdleTimeout,
+		UpstreamDrainTimeout: s.upstreamDrainTimeout,
+	}
 }
 
 // StreamOutcome holds classification facts only; upstream messages never
@@ -109,7 +155,7 @@ func (s *StreamStatus) CaptureUpstreamError(data string, secrets ...string) {
 // CaptureUpstreamSSEError also recognizes errors identified by the SSE event
 // field when the JSON payload omits its own type.
 func (s *StreamStatus) CaptureUpstreamSSEError(data, eventType string, secrets ...string) {
-	if s == nil || s.UpstreamErrorDetails() != nil {
+	if s == nil {
 		return
 	}
 	details := ParseUpstreamError(data, eventType, secrets...)
@@ -119,8 +165,10 @@ func (s *StreamStatus) CaptureUpstreamSSEError(data, eventType string, secrets .
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.upstreamError == nil {
+	terminalFailure := eventType == "response.failed"
+	if s.upstreamError == nil || terminalFailure && !s.terminalUpstreamError {
 		s.upstreamError = details
+		s.terminalUpstreamError = terminalFailure
 	}
 }
 

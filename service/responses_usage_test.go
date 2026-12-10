@@ -72,6 +72,47 @@ func TestResponsesUsageAccumulatorTerminalAccounting(t *testing.T) {
 	}
 }
 
+func TestResponsesUsageAccumulatorBareErrorWaitsForTerminalEvent(t *testing.T) {
+	info := &relaycommon.RelayInfo{OriginModelName: "gpt-5.1", StreamStatus: relaycommon.NewStreamStatus()}
+	accumulator := NewResponsesUsageAccumulator(info)
+	accumulator.Observe(&dto.ResponsesStreamResponse{
+		Type:    "error",
+		Code:    "incomplete_stream",
+		Message: "waiting for response.failed",
+	}, nil)
+	assert.False(t, accumulator.imageCommitted, "a diagnostic error event does not finalize terminal usage")
+
+	upstream := &dto.Usage{InputTokens: 29, OutputTokens: 4, TotalTokens: 33}
+	image := dto.ResponsesOutput{ID: "image-1", Type: dto.ResponsesOutputTypeImageGenerationCall, Status: "completed", Result: "image-data"}
+	accumulator.Observe(&dto.ResponsesStreamResponse{
+		Type: "response.failed",
+		Response: &dto.OpenAIResponsesResponse{
+			Usage:  upstream,
+			Output: []dto.ResponsesOutput{image},
+		},
+	}, nil)
+
+	usage := accumulator.Finish()
+	assert.Equal(t, 29, usage.PromptTokens)
+	assert.Equal(t, 4, usage.CompletionTokens)
+	assert.Equal(t, 33, usage.TotalTokens)
+	require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
+	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+}
+
+func TestResponsesUsageAccumulatorBareErrorWithoutTerminalDoesNotBillPrompt(t *testing.T) {
+	info := &relaycommon.RelayInfo{OriginModelName: "gpt-5.1", StreamStatus: relaycommon.NewStreamStatus()}
+	info.SetEstimatePromptTokens(100)
+	accumulator := NewResponsesUsageAccumulator(info)
+	accumulator.Observe(&dto.ResponsesStreamResponse{Type: "error", Code: "server_is_overloaded"}, nil)
+
+	usage := accumulator.Finish()
+	assert.Equal(t, relaycommon.ResponseOutcomeFailed, relaycommon.ResponseOutcome(info.StreamStatus.ResponseOutcome()))
+	assert.Zero(t, usage.PromptTokens)
+	assert.Zero(t, usage.CompletionTokens)
+	assert.Zero(t, usage.TotalTokens)
+}
+
 func TestResponsesUsageAccumulatorInterruptedTextFallback(t *testing.T) {
 	for _, withUsage := range []bool{false, true} {
 		name := "disconnect without terminal usage"
@@ -120,7 +161,7 @@ func TestObserveResponsesOutcomeRecordsProtocolFacts(t *testing.T) {
 		wantType    string
 		wantIncompl string
 	}{
-		{"flat sse error", `{"type":"error","code":"context_length_exceeded","message":"too long"}`, relaycommon.ResponseOutcomeFailed, "context_length_exceeded", "", ""},
+		{"bare sse error is not terminal", `{"type":"error","code":"context_length_exceeded","message":"too long"}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},
 		{"done with failed status", `{"type":"response.done","response":{"status":"failed","error":{"code":"invalid_api_key","type":"invalid_request_error","message":"bad key"}}}`, relaycommon.ResponseOutcomeFailed, "invalid_api_key", "invalid_request_error", ""},
 		{"incomplete keeps reason", `{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`, relaycommon.ResponseOutcomeIncomplete, "", "", "max_output_tokens"},
 		{"in progress is not terminal", `{"type":"response.created","response":{"status":"in_progress"}}`, relaycommon.ResponseOutcomeUnknown, "", "", ""},

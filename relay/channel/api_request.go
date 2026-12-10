@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -535,7 +536,23 @@ func keepUpstreamRedirectResponse(_ *http.Request, _ []*http.Request) error {
 	return http.ErrUseLastResponse
 }
 
+type streamUpstreamBody struct {
+	io.ReadCloser
+	release context.CancelFunc
+}
+
+func (b *streamUpstreamBody) Close() error {
+	b.release()
+	return b.ReadCloser.Close()
+}
+
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+	if err := c.Request.Context().Err(); err != nil {
+		return nil, err
+	}
+	if err := req.Context().Err(); err != nil {
+		return nil, err
+	}
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
@@ -567,8 +584,17 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 	}
 
 	common2.SetContextKey(c, appconstant.ContextKeyUpstreamRequestOrigin, req.URL.Scheme+"://"+req.URL.Host)
+	var release context.CancelFunc
+	if info.IsStream {
+		upstreamContext, cancel := helper.NewStreamUpstreamContext(helper.RelayClientContext(c), c.Request.Context(), req.Context())
+		release = cancel
+		req = req.WithContext(upstreamContext)
+	}
 	resp, err := relayClient.Do(req)
 	if err != nil {
+		if release != nil {
+			release()
+		}
 		// A url.Error quotes the request URL, whose query may carry a
 		// credential: log its operation, the host and the cause only.
 		reason := err.Error()
@@ -580,7 +606,15 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 		return nil, types.NewError(err, types.ErrorCodeDoRequestFailed, types.ErrOptionWithHideErrMsg("upstream error: do request failed"))
 	}
 	if resp == nil {
+		if release != nil {
+			release()
+		}
 		return nil, errors.New("resp is nil")
+	}
+	if release != nil && resp.Body != nil {
+		resp.Body = &streamUpstreamBody{ReadCloser: resp.Body, release: release}
+	} else if release != nil {
+		release()
 	}
 	if common2.DebugEnabled {
 		policy := service.NormalizeHTTPTransportPolicy(info.ChannelSetting)

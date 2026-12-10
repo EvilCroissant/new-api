@@ -45,6 +45,9 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	streamFailed := false
 
 	sendResponsesEvent := func(eventType string, payload dto.ResponsesStreamResponse) bool {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			return true
+		}
 		payload.Type = eventType
 		data, err := common.Marshal(payload)
 		if err != nil {
@@ -99,6 +102,9 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			sr.Stop(streamErr)
 			return
 		}
+		if claudeResponse.Type == "" {
+			claudeResponse.Type = sr.EventType()
+		}
 		if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 			if failResponsesStream(fmt.Errorf("%s", claudeError.Message)) {
 				sr.Stop(streamErr)
@@ -124,6 +130,12 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 		}
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 		countClaudeStreamBillableTools(info, &claudeResponse)
+		if sr.DownstreamUnavailable() {
+			if info.StreamStatus.ResponseOutcome() != "" {
+				sr.Stop(nil)
+			}
+			return
+		}
 		hostedEvents, consumed, err := hostedBridge.Convert(&claudeResponse, state)
 		if err != nil {
 			if failResponsesStream(err) {
@@ -160,9 +172,17 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 				return
 			}
 		}
-	})
+	}, helper.WithClientDisconnectDrain())
 	if streamErr != nil {
+		if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+			completeClaudeStreamUsage(c, info, claudeInfo)
+			return claudeInfo.Usage, nil
+		}
 		return nil, streamErr
+	}
+	if c != nil && c.Request != nil && c.Request.Context().Err() != nil {
+		completeClaudeStreamUsage(c, info, claudeInfo)
+		return claudeInfo.Usage, nil
 	}
 	if streamFailed {
 		// The client received response.failed: output it got before the failure

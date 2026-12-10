@@ -1,6 +1,10 @@
 package constant
 
 var StreamingTimeout int
+
+// StreamDrainTimeout bounds the upstream response drain after client cancellation.
+// Zero disables post-disconnect collection. initConstantEnv defaults it to StreamingTimeout.
+var StreamDrainTimeout = 300
 var DifyDebug bool
 var MaxFileDownloadMB int
 var StreamScannerMaxBufferMB int

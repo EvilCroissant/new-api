@@ -1,6 +1,7 @@
 package helper
 
 import (
+	"context"
 	"errors"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -11,13 +12,32 @@ import (
 // to record soft errors, signal fatal stops, or mark normal completion.
 // StreamScannerHandler checks IsStopped() after each callback invocation.
 type StreamResult struct {
-	status  *relaycommon.StreamStatus
-	stopped bool
-	done    bool
+	status    *relaycommon.StreamStatus
+	stopped   bool
+	done      bool
+	client    context.Context
+	request   context.Context
+	draining  bool
+	eventType string
 }
 
 func newStreamResult(status *relaycommon.StreamStatus) *StreamResult {
 	return &StreamResult{status: status}
+}
+
+// ClientDisconnected lets usage handlers keep parsing while skipping writes.
+func (r *StreamResult) ClientDisconnected() bool {
+	return r.client != nil && r.client.Err() != nil
+}
+
+// DownstreamUnavailable also covers a gateway-side cancellation of this attempt.
+func (r *StreamResult) DownstreamUnavailable() bool {
+	return r.ClientDisconnected() || r.request != nil && r.request.Err() != nil
+}
+
+// EventType returns the SSE event field associated with the current data frame.
+func (r *StreamResult) EventType() string {
+	return r.eventType
 }
 
 // Error records a soft error. The stream continues processing.
@@ -45,7 +65,7 @@ func (r *StreamResult) Stop(err error) {
 func (r *StreamResult) Done() {
 	r.status.SetEndReason(relaycommon.StreamEndReasonDone, nil)
 	r.stopped = true
-	r.done = true
+	r.done = !r.draining
 }
 
 // IsStopped returns whether Stop() or Done() was called during this chunk.
@@ -56,4 +76,5 @@ func (r *StreamResult) IsStopped() bool {
 // reset clears the per-chunk stopped flag so the object can be reused.
 func (r *StreamResult) reset() {
 	r.stopped = false
+	r.eventType = ""
 }

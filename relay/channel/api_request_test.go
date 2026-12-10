@@ -2,15 +2,131 @@ package channel
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDoRequestClosingStreamAttemptKeepsClientContextForRetry(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousPingEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	t.Cleanup(func() { settings.PingIntervalEnabled = previousPingEnabled })
+	service.InitHttpClient()
+
+	firstAttemptCanceled := make(chan struct{})
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			close(firstAttemptCanceled)
+			return
+		}
+		_, _ = io.WriteString(w, "data: retry\n\n")
+	}))
+	defer upstream.Close()
+
+	clientContext, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(clientContext)
+	info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+	firstRequest, err := http.NewRequestWithContext(clientContext, http.MethodPost, upstream.URL, strings.NewReader("{}"))
+	require.NoError(t, err)
+	firstResponse, err := DoRequest(c, firstRequest, info)
+	require.NoError(t, err)
+	require.NoError(t, firstResponse.Body.Close())
+	select {
+	case <-firstAttemptCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing the first response did not cancel its upstream attempt")
+	}
+	require.NoError(t, clientContext.Err(), "releasing one upstream attempt must preserve the incoming client context")
+
+	secondRequest, err := http.NewRequestWithContext(clientContext, http.MethodPost, upstream.URL, strings.NewReader("{}"))
+	require.NoError(t, err)
+	secondResponse, err := DoRequest(c, secondRequest, info)
+	require.NoError(t, err, "the next upstream attempt must remain usable")
+	defer secondResponse.Body.Close()
+	body, err := io.ReadAll(secondResponse.Body)
+	require.NoError(t, err)
+	assert.Equal(t, "data: retry\n\n", string(body))
+	assert.EqualValues(t, 2, attempts.Load())
+}
+
+func TestDoRequestBoundsHeaderWaitAfterClientDisconnect(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousPingEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	previousStreamingTimeout, previousDrainTimeout := constant.StreamingTimeout, constant.StreamDrainTimeout
+	constant.StreamingTimeout, constant.StreamDrainTimeout = 5, 1
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled = previousPingEnabled
+		constant.StreamingTimeout, constant.StreamDrainTimeout = previousStreamingTimeout, previousDrainTimeout
+	})
+	service.InitHttpClient()
+
+	requestArrived := make(chan struct{})
+	serverRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(serverRelease) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		close(requestArrived)
+		<-serverRelease
+	}))
+	defer func() {
+		releaseServer()
+		upstream.Close()
+	}()
+
+	clientContext, cancelClient := context.WithCancel(context.Background())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(clientContext)
+	info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+	request, err := http.NewRequestWithContext(clientContext, http.MethodPost, upstream.URL, strings.NewReader("{}"))
+	require.NoError(t, err)
+	type requestResult struct {
+		response *http.Response
+		err      error
+	}
+	result := make(chan requestResult, 1)
+	go func() {
+		response, requestErr := DoRequest(c, request, info)
+		result <- requestResult{response: response, err: requestErr}
+	}()
+	select {
+	case <-requestArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream did not receive the streaming request")
+	}
+	cancelClient()
+	select {
+	case requestResult := <-result:
+		assert.Error(t, requestResult.err)
+		if requestResult.response != nil {
+			_ = requestResult.response.Body.Close()
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not return after the header wait budget expired")
+	}
+	releaseServer()
+}
 
 func TestNewTaskAPIRequestInheritsClientCancellation(t *testing.T) {
 	recorder := httptest.NewRecorder()

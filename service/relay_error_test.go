@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,6 +24,19 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestDecideRelayRetryStopsAfterClientCancellation(t *testing.T) {
+	requestContext, cancel := context.WithCancel(context.Background())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
+	upstreamError := types.NewErrorWithStatusCode(errors.New("upstream failed"), types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
+
+	assert.Equal(t, "retry", DecideRelayRetry(c, upstreamError, 2).Action)
+	cancel()
+	decision := DecideRelayRetry(c, upstreamError, 2)
+	assert.Equal(t, "stop", decision.Action)
+	assert.Equal(t, "non_retryable_error", decision.Reason)
+}
 
 func TestShouldRetryRelayErrorHonorsChannelPinOnChannelError(t *testing.T) {
 	err := types.NewError(errors.New("channel failed"), types.ErrorCodeChannelNoAvailableKey)

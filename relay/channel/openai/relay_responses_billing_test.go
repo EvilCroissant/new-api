@@ -128,8 +128,8 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 	}{
 		{name: "completed without upstream EOF", event: "response.completed", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "done alias without upstream EOF", event: "response.done", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
-		{name: "disconnect during terminal flush", event: "response.completed", responseStatus: "completed", cancel: true, wantEnd: relaycommon.StreamEndReasonDone},
-		{name: "completion then cancellation and cleanup EOF", event: "response.completed", responseStatus: "completed", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonDone},
+		{name: "disconnect during terminal flush", event: "response.completed", responseStatus: "completed", cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
+		{name: "completion then cancellation and cleanup EOF", event: "response.completed", responseStatus: "completed", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "midstream disconnect", event: "response.output_text.delta", cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "midstream disconnect followed by cleanup EOF", event: "response.output_text.delta", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "cancellation before flush", event: "response.completed", responseStatus: "completed", cancel: true, cancelBeforeFlush: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
@@ -270,6 +270,55 @@ func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
 	require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, "priced_fn")
 	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools["priced_fn"].CallCount)
 	assert.NotContains(t, info.ResponsesUsageInfo.BuiltInTools, "unpriced_fn")
+}
+
+func TestOaiResponsesStreamHandlerCollectsFailureUsageAfterDisconnect(t *testing.T) {
+	previousStreamingTimeout, previousDrainTimeout := constant.StreamingTimeout, constant.StreamDrainTimeout
+	constant.StreamingTimeout, constant.StreamDrainTimeout = 5, 3
+	t.Cleanup(func() {
+		constant.StreamingTimeout, constant.StreamDrainTimeout = previousStreamingTimeout, previousDrainTimeout
+	})
+
+	requestContext, cancel := context.WithCancel(context.Background())
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(requestContext)
+	common.SetContextKey(c, constant.ContextKeyRelayClientContext, requestContext)
+	info := &relaycommon.RelayInfo{
+		IsStream: true, RelayFormat: types.RelayFormatOpenAIResponses,
+		OriginModelName: "gpt-4o", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+	}
+	event := "data: {\"type\":\"error\",\"code\":\"upstream_warning\",\"message\":\"waiting for terminal event\"}\n\n" +
+		`event: response.failed` + "\n" +
+		"data: {\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"incomplete_stream\",\"message\":\"Upstream stream ended early\"},\"usage\":{\"input_tokens\":29,\"output_tokens\":4,\"total_tokens\":33,\"input_tokens_details\":{\"cached_tokens\":7}},\"output\":[{\"id\":\"image-1\",\"type\":\"image_generation_call\",\"status\":\"completed\",\"result\":\"image-data\"}]}}\n\n"
+	response := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(event)),
+	}
+	cancel()
+
+	usage, apiErr := OaiResponsesStreamHandler(c, info, response)
+	require.Nil(t, apiErr)
+	require.NotNil(t, usage)
+	assert.Equal(t, 29, usage.PromptTokens)
+	assert.Equal(t, 4, usage.CompletionTokens)
+	assert.Equal(t, 33, usage.TotalTokens)
+	assert.Equal(t, 7, usage.PromptTokensDetails.CachedTokens)
+	require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
+	assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+	require.NotNil(t, info.StreamStatus)
+	assert.Equal(t, relaycommon.StreamEndReasonClientGone, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.ResponseOutcomeFailed, info.StreamStatus.OutcomeSnapshot().Response)
+	assert.Equal(t, "Upstream stream ended early", info.StreamStatus.UpstreamErrorMessage())
+	log := service.GenerateTextOtherInfo(c, info, 1, 1, 1, 0, 1, 0, 1).Snapshot()["stream_status"].(map[string]any)
+	assert.Equal(t, "error", log["status"])
+	assert.Equal(t, "client_gone", log["end_reason"])
+	assert.Equal(t, "failed", log["response_status"])
+	require.Contains(t, log, "upstream_error_details")
+	details, ok := log["upstream_error_details"].(*relaycommon.UpstreamErrorDetails)
+	require.True(t, ok)
+	assert.Equal(t, "incomplete_stream", details.Code)
+	assert.Equal(t, "Upstream stream ended early", details.Message)
 }
 
 func TestOaiResponsesHandlerDeclaredToolsWithoutOutputCountZero(t *testing.T) {

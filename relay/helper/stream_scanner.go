@@ -134,7 +134,14 @@ func (w *streamResponseWriter) Unwrap() http.ResponseWriter {
 type StreamScannerOption func(*streamScannerConfig)
 
 type streamScannerConfig struct {
-	isFirstResponse func(data string) bool
+	isFirstResponse      func(data string) bool
+	drainAfterDisconnect bool
+}
+
+// WithClientDisconnectDrain collects terminal usage from the current upstream
+// after connection cancellation. Handlers must skip downstream writes then.
+func WithClientDisconnectDrain() StreamScannerOption {
+	return func(cfg *streamScannerConfig) { cfg.drainAfterDisconnect = true }
 }
 
 // WithFirstResponsePredicate delays info.SetFirstResponseTime until a
@@ -167,6 +174,22 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	// 无条件新建 StreamStatus
 	info.StreamStatus = relaycommon.NewStreamStatus()
+	requestContext := c.Request.Context()
+	clientContext := RelayClientContext(c)
+	canDrain := func() bool {
+		return cfg.drainAfterDisconnect && clientContext.Err() != nil && StreamDrainTimeout() > 0
+	}
+	setRequestEndReason := func(err error) {
+		if clientErr := clientContext.Err(); clientErr != nil {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, clientErr)
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, err)
+			return
+		}
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -174,7 +197,6 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	var (
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
-		scanner     = NewStreamScanner(&clientCancelReader{Reader: resp.Body, ctx: c.Request.Context()})
 		ticker      = time.NewTicker(streamingTimeout)
 		pingTicker  *time.Ticker
 		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
@@ -182,6 +204,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		cleanupOnce sync.Once
 		stopOnce    sync.Once
 	)
+	var reader io.Reader = resp.Body
+	if !cfg.drainAfterDisconnect {
+		reader = &clientCancelReader{Reader: resp.Body, ctx: requestContext}
+	}
+	scanner := NewStreamScanner(reader)
 
 	stop := func() {
 		stopOnce.Do(func() {
@@ -231,7 +258,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		// A canceled read is not an upstream EOF: discard an unfinished line.
-		if atEOF && c.Request.Context().Err() != nil && bytes.IndexByte(data, '\n') < 0 {
+		if atEOF && requestContext.Err() != nil && !canDrain() && bytes.IndexByte(data, '\n') < 0 {
 			return len(data), nil, nil
 		}
 		return bufio.ScanLines(data, atEOF)
@@ -290,8 +317,14 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	dataChan := make(chan string, 10)
+	type streamFrame struct {
+		data      string
+		eventType string
+	}
+	dataChan := make(chan streamFrame, 10)
 	sr := newStreamResult(info.StreamStatus)
+	sr.client = clientContext
+	sr.request = requestContext
 
 	wg.Add(1)
 	gopool.Go(func() {
@@ -303,19 +336,23 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			stop()
 			wg.Done()
 		}()
-		for data := range dataChan {
-			if err := c.Request.Context().Err(); err != nil {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-				return
+		for frame := range dataChan {
+			if err := requestContext.Err(); err != nil {
+				setRequestEndReason(err)
+				if !canDrain() {
+					return
+				}
 			}
 			sr.reset()
 			func() {
 				writeMutex.Lock()
 				defer writeMutex.Unlock()
-				if c.Request.Context().Err() != nil {
+				if requestContext.Err() != nil && !canDrain() {
 					return
 				}
-				dataHandler(data, sr)
+				sr.draining = clientContext.Err() != nil
+				sr.eventType = frame.eventType
+				dataHandler(frame.data, sr)
 			}()
 			if sr.IsStopped() {
 				return
@@ -337,88 +374,153 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
-		eventType := ""
-		var eventData strings.Builder
-		for scanner.Scan() {
-			data := scanner.Text()
-			if data == "" {
-				info.StreamStatus.CaptureUpstreamSSEError(eventData.String(), eventType, upstreamKey)
+		if cfg.drainAfterDisconnect {
+			eventType := ""
+			var eventData strings.Builder
+			hasData := false
+			emitEvent := func() bool {
+				data := strings.TrimSpace(eventData.String())
+				frameType := eventType
 				eventData.Reset()
 				eventType = ""
-			} else if event, ok := strings.CutPrefix(data, "event:"); ok {
-				eventType = strings.TrimSpace(event)
-			}
-			// Parse buffered event/data lines before honoring cancellation. The
-			// reader prevents any further upstream reads after the client leaves.
-			if payload, ok := strings.CutPrefix(data, "data:"); ok {
-				info.StreamStatus.CaptureUpstreamSSEError(strings.TrimSpace(payload), eventType, upstreamKey)
-				// SSE joins multiple data fields with newlines. Keep diagnostics
-				// bounded by the same limit as the scanner and stop after capture.
-				if info.StreamStatus.UpstreamErrorMessage() == "" && eventData.Len() < getScannerBufferSize() {
-					payload, _ = strings.CutPrefix(payload, " ")
-					eventData.WriteString(payload[:min(len(payload), getScannerBufferSize()-eventData.Len())])
-					if eventData.Len() < getScannerBufferSize() {
-						eventData.WriteByte('\n')
+				hasData = false
+				if data == "" {
+					return true
+				}
+				if data == "[DONE]" {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+					logger.LogDebug(c, "received [DONE], stopping scanner")
+					return false
+				}
+
+				info.StreamStatus.CaptureUpstreamSSEError(data, frameType, upstreamKey)
+				if err := requestContext.Err(); err != nil {
+					setRequestEndReason(err)
+					if !canDrain() {
+						return true
 					}
 				}
-			}
-			if err := c.Request.Context().Err(); err != nil {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
-				continue
-			}
-			// 检查是否需要停止
-			select {
-			case <-stopChan:
-				if c.Request.Context().Err() != nil {
-					continue
+				select {
+				case <-stopChan:
+					return false
+				case <-ctx.Done():
+					return false
+				default:
 				}
-				return
-			case <-ctx.Done():
-				if c.Request.Context().Err() != nil {
-					continue
-				}
-				return
-			default:
-			}
 
-			ticker.Reset(streamingTimeout)
-			logger.LogDebug(c, "stream scanner data: %s", data)
-
-			data, hasDataPrefix := strings.CutPrefix(data, "data:")
-			data = strings.TrimSpace(data)
-			if !hasDataPrefix && data != "[DONE]" {
-				continue
-			}
-			if data == "" {
-				continue
-			}
-			if data != "[DONE]" {
-				if info.IsFirstResponsePending() &&
+				if requestContext.Err() == nil && info.IsFirstResponsePending() &&
 					info.StreamStatus.UpstreamErrorMessage() == "" &&
 					(cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
 					info.SetFirstResponseTime()
 				}
 				info.ReceivedResponseCount++
+				logger.LogDebug(c, "stream scanner data: %s", data)
 
 				select {
-				case dataChan <- data:
-				case <-c.Request.Context().Done():
-					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+				case dataChan <- streamFrame{data: data, eventType: frameType}:
+					return true
 				case <-ctx.Done():
-					if c.Request.Context().Err() != nil {
-						continue
-					}
-					return
+					return false
 				case <-stopChan:
-					if c.Request.Context().Err() != nil {
-						continue
+					return false
+				}
+			}
+
+			for scanner.Scan() {
+				line := scanner.Text()
+				ticker.Reset(streamingTimeout)
+				switch {
+				case line == "":
+					if !emitEvent() {
+						return
 					}
+				case strings.HasPrefix(line, "event:"):
+					eventType = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+				case strings.HasPrefix(line, "data:"):
+					payload := strings.TrimPrefix(line, "data:")
+					payload, _ = strings.CutPrefix(payload, " ")
+					nextLength := eventData.Len() + len(payload)
+					if hasData {
+						nextLength++
+					}
+					if nextLength > getScannerBufferSize() {
+						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, bufio.ErrTooLong)
+						return
+					}
+					if hasData {
+						eventData.WriteByte('\n')
+					}
+					eventData.WriteString(payload)
+					hasData = true
+				}
+			}
+			if scanner.Err() == nil && !emitEvent() {
+				return
+			}
+		} else {
+			eventType := ""
+			var eventData strings.Builder
+			for scanner.Scan() {
+				data := scanner.Text()
+				if data == "" {
+					info.StreamStatus.CaptureUpstreamSSEError(eventData.String(), eventType, upstreamKey)
+					eventData.Reset()
+					eventType = ""
+				} else if event, ok := strings.CutPrefix(data, "event:"); ok {
+					eventType = strings.TrimSpace(event)
+				}
+				if payload, ok := strings.CutPrefix(data, "data:"); ok {
+					info.StreamStatus.CaptureUpstreamSSEError(strings.TrimSpace(payload), eventType, upstreamKey)
+					if info.StreamStatus.UpstreamErrorMessage() == "" && eventData.Len() < getScannerBufferSize() {
+						payload, _ = strings.CutPrefix(payload, " ")
+						eventData.WriteString(payload[:min(len(payload), getScannerBufferSize()-eventData.Len())])
+						if eventData.Len() < getScannerBufferSize() {
+							eventData.WriteByte('\n')
+						}
+					}
+				}
+				if err := requestContext.Err(); err != nil {
+					setRequestEndReason(err)
+					continue
+				}
+				select {
+				case <-stopChan:
+					return
+				case <-ctx.Done():
+					return
+				default:
+				}
+
+				ticker.Reset(streamingTimeout)
+				logger.LogDebug(c, "stream scanner data: %s", data)
+				data, hasDataPrefix := strings.CutPrefix(data, "data:")
+				data = strings.TrimSpace(data)
+				if !hasDataPrefix && data != "[DONE]" {
+					continue
+				}
+				if data == "" {
+					continue
+				}
+				if data != "[DONE]" {
+					if info.IsFirstResponsePending() && info.StreamStatus.UpstreamErrorMessage() == "" &&
+						(cfg.isFirstResponse == nil || cfg.isFirstResponse(data)) {
+						info.SetFirstResponseTime()
+					}
+					info.ReceivedResponseCount++
+					select {
+					case dataChan <- streamFrame{data: data, eventType: eventType}:
+					case <-requestContext.Done():
+						setRequestEndReason(requestContext.Err())
+					case <-ctx.Done():
+						return
+					case <-stopChan:
+						return
+					}
+				} else {
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+					logger.LogDebug(c, "received [DONE], stopping scanner")
 					return
 				}
-			} else {
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
-				logger.LogDebug(c, "received [DONE], stopping scanner")
-				return
 			}
 		}
 
@@ -427,8 +529,17 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		if ctx.Err() != nil {
 			return
 		}
-		if err := c.Request.Context().Err(); err != nil {
-			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+		if cfg.drainAfterDisconnect {
+			if resp.Request != nil && errors.Is(context.Cause(resp.Request.Context()), ErrStreamDrainTimeout) {
+				info.StreamStatus.MarkUpstreamDrainTimeout()
+			}
+			readErr := scanner.Err()
+			if !errors.Is(readErr, context.Canceled) {
+				info.StreamStatus.RecordUpstreamReadEnd(readErr)
+			}
+		}
+		if err := requestContext.Err(); err != nil {
+			setRequestEndReason(err)
 			return
 		}
 		if err := scanner.Err(); err != nil {
@@ -440,18 +551,27 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
 	})
 
-	// 主循环等待完成或超时
-	select {
-	case <-ticker.C:
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
-	case <-stopChan:
-		// EndReason already set by the goroutine that triggered stopChan
-	case <-c.Request.Context().Done():
-		// 客户端断开：立即 cleanup 关闭上游 resp.Body，解除 scanner 阻塞并让上游停止生成，
-		// 避免为已放弃的请求继续消费上游 token。
-		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
+	requestDone := requestContext.Done()
+	for {
+		select {
+		case <-ticker.C:
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, nil)
+			if canDrain() {
+				info.StreamStatus.MarkUpstreamIdleTimeout()
+			}
+			goto finished
+		case <-stopChan:
+			goto finished
+		case <-requestDone:
+			setRequestEndReason(requestContext.Err())
+			if !canDrain() {
+				goto finished
+			}
+			requestDone = nil
+		}
 	}
 
+finished:
 	cleanup()
 	// All stream goroutines have joined. Done from a successfully delivered
 	// protocol completion can now correct a cancellation that won while its

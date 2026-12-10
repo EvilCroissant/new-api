@@ -17,8 +17,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
+	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -27,6 +29,233 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestResponsesStreamCollectsTerminalUsageAfterClientDisconnect(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousPingEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	previousStreamingTimeout, previousDrainTimeout := constant.StreamingTimeout, constant.StreamDrainTimeout
+	constant.StreamingTimeout, constant.StreamDrainTimeout = 5, 3
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled = previousPingEnabled
+		constant.StreamingTimeout, constant.StreamDrainTimeout = previousStreamingTimeout, previousDrainTimeout
+	})
+	service.InitHttpClient()
+
+	terminalRelease := make(chan struct{})
+	heartbeatsSent := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseTerminal := func() { releaseOnce.Do(func() { close(terminalRelease) }) }
+	defer releaseTerminal()
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n")
+		w.(http.Flusher).Flush()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for heartbeatCount := 0; ; heartbeatCount++ {
+			select {
+			case <-terminalRelease:
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":17,\"output_tokens\":6,\"total_tokens\":23,\"input_tokens_details\":{\"cached_tokens\":3}}}}\n\n")
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				if _, err := io.WriteString(w, ": heartbeat\n\n"); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+				if heartbeatCount == 11 {
+					close(heartbeatsSent)
+				}
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	clientGone := make(chan struct{})
+	type relayResult struct {
+		usage  *relaydto.Usage
+		apiErr *types.NewAPIError
+		status *relaycommon.StreamStatus
+	}
+	result := make(chan relayResult, 1)
+	engine := gin.New()
+	engine.POST("/v1/responses", func(c *gin.Context) {
+		clientContext := c.Request.Context()
+		common.SetContextKey(c, constant.ContextKeyRelayClientContext, clientContext)
+		go func() {
+			<-clientContext.Done()
+			close(clientGone)
+		}()
+		info := &relaycommon.RelayInfo{
+			IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+			OriginModelName: "gpt-4o", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		request, err := http.NewRequestWithContext(clientContext, http.MethodPost, upstream.URL, nil)
+		if err != nil {
+			result <- relayResult{apiErr: types.NewError(err, types.ErrorCodeDoRequestFailed)}
+			return
+		}
+		response, err := channel.DoRequest(c, request, info)
+		if err != nil {
+			result <- relayResult{apiErr: types.NewError(err, types.ErrorCodeDoRequestFailed)}
+			return
+		}
+		usage, apiErr := openai.OaiResponsesStreamHandler(c, info, response)
+		result <- relayResult{usage: usage, apiErr: apiErr, status: info.StreamStatus}
+	})
+	gateway := httptest.NewServer(engine)
+	defer gateway.Close()
+	defer releaseTerminal()
+
+	response, err := (&http.Client{Timeout: 4 * time.Second}).Post(gateway.URL+"/v1/responses", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	reader := bufio.NewReader(response.Body)
+	var firstEvent strings.Builder
+	for !strings.Contains(firstEvent.String(), "response.created") {
+		line, readErr := reader.ReadString('\n')
+		require.NoError(t, readErr)
+		firstEvent.WriteString(line)
+	}
+	require.NoError(t, response.Body.Close())
+	select {
+	case <-clientGone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("gateway did not observe downstream disconnect")
+	}
+	select {
+	case <-heartbeatsSent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream stream stopped while heartbeats were still arriving")
+	}
+	releaseTerminal()
+
+	select {
+	case relayResult := <-result:
+		require.Nil(t, relayResult.apiErr)
+		require.NotNil(t, relayResult.usage)
+		assert.Equal(t, 17, relayResult.usage.PromptTokens)
+		assert.Equal(t, 6, relayResult.usage.CompletionTokens)
+		assert.Equal(t, 23, relayResult.usage.TotalTokens)
+		assert.Equal(t, 3, relayResult.usage.PromptTokensDetails.CachedTokens)
+		require.NotNil(t, relayResult.status)
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, relayResult.status.EndReason)
+		assert.Equal(t, relaycommon.ResponseOutcomeCompleted, relayResult.status.OutcomeSnapshot().Response)
+	case <-time.After(4 * time.Second):
+		t.Fatal("gateway did not finish processing the late terminal event")
+	}
+	assert.EqualValues(t, 1, attempts.Load(), "a disconnected client must not trigger another upstream attempt")
+}
+
+func TestResponsesStreamDrainTimeoutBoundsHeartbeatStream(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousPingEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	previousStreamingTimeout, previousDrainTimeout := constant.StreamingTimeout, constant.StreamDrainTimeout
+	constant.StreamingTimeout, constant.StreamDrainTimeout = 5, 1
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled = previousPingEnabled
+		constant.StreamingTimeout, constant.StreamDrainTimeout = previousStreamingTimeout, previousDrainTimeout
+	})
+	service.InitHttpClient()
+
+	var attempts atomic.Int32
+	upstreamCanceled := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\"}}\n\n")
+		w.(http.Flusher).Flush()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				close(upstreamCanceled)
+				return
+			case <-ticker.C:
+				if _, err := io.WriteString(w, ": heartbeat\n\n"); err != nil {
+					return
+				}
+				w.(http.Flusher).Flush()
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	clientGone := make(chan struct{})
+	type relayResult struct {
+		usage  *relaydto.Usage
+		apiErr *types.NewAPIError
+		status *relaycommon.StreamStatus
+	}
+	result := make(chan relayResult, 1)
+	engine := gin.New()
+	engine.POST("/v1/responses", func(c *gin.Context) {
+		clientContext := c.Request.Context()
+		common.SetContextKey(c, constant.ContextKeyRelayClientContext, clientContext)
+		go func() {
+			<-clientContext.Done()
+			close(clientGone)
+		}()
+		info := &relaycommon.RelayInfo{
+			IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses,
+			OriginModelName: "gpt-4o", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+		}
+		info.SetEstimatePromptTokens(30)
+		request, err := http.NewRequestWithContext(clientContext, http.MethodPost, upstream.URL, nil)
+		if err != nil {
+			result <- relayResult{apiErr: types.NewError(err, types.ErrorCodeDoRequestFailed)}
+			return
+		}
+		response, err := channel.DoRequest(c, request, info)
+		if err != nil {
+			result <- relayResult{apiErr: types.NewError(err, types.ErrorCodeDoRequestFailed)}
+			return
+		}
+		usage, apiErr := openai.OaiResponsesStreamHandler(c, info, response)
+		result <- relayResult{usage: usage, apiErr: apiErr, status: info.StreamStatus}
+	})
+	gateway := httptest.NewServer(engine)
+	defer gateway.Close()
+
+	response, err := (&http.Client{Timeout: 4 * time.Second}).Post(gateway.URL+"/v1/responses", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	reader := bufio.NewReader(response.Body)
+	var firstEvent strings.Builder
+	for !strings.Contains(firstEvent.String(), "response.created") {
+		line, readErr := reader.ReadString('\n')
+		require.NoError(t, readErr)
+		firstEvent.WriteString(line)
+	}
+	require.NoError(t, response.Body.Close())
+	select {
+	case <-clientGone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("gateway did not observe downstream disconnect")
+	}
+
+	select {
+	case relayResult := <-result:
+		require.Nil(t, relayResult.apiErr)
+		require.NotNil(t, relayResult.usage)
+		require.NotNil(t, relayResult.status)
+		assert.Equal(t, relaycommon.StreamEndReasonClientGone, relayResult.status.EndReason)
+		assert.True(t, relayResult.status.DiagnosticsSnapshot().UpstreamDrainTimeout)
+		assert.Equal(t, "local", relayResult.usage.UsageSource)
+		assert.EqualValues(t, 1, attempts.Load(), "heartbeats must not start another upstream attempt")
+	case <-time.After(4 * time.Second):
+		t.Fatal("upstream drain timeout did not close the heartbeat stream")
+	}
+	select {
+	case <-upstreamCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("drain timeout did not cancel the upstream request")
+	}
+}
 
 func TestRelayKeepAliveDuringImagePreparation(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
