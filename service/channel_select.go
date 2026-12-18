@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -74,7 +75,6 @@ type RetryParam struct {
 	lastFailedChannelID int
 	lastFailedPriority  int64
 	lastFailedGroup     string
-	resetNextTry        bool
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -101,23 +101,11 @@ func (p *RetryParam) getPriorityRetry(group string) (int, *int64) {
 	return retry, &selection.Priority
 }
 
-func (p *RetryParam) SetRetry(retry int) {
-	p.Retry = &retry
-}
-
 func (p *RetryParam) IncreaseRetry() {
-	if p.resetNextTry {
-		p.resetNextTry = false
-		return
-	}
 	if p.Retry == nil {
 		p.Retry = new(int)
 	}
 	*p.Retry++
-}
-
-func (p *RetryParam) ResetRetryNextTry() {
-	p.resetNextTry = true
 }
 
 func (p *RetryParam) MarkChannelFailed(channel *model.Channel) {
@@ -158,17 +146,30 @@ func (p *RetryParam) selectRetryChannel(group string, filters []dto.ChannelFilte
 	return channel, true, err
 }
 
+// autoGroupRange permits initial discovery across empty groups. Once a request
+// has failed, both FRT and ordinary retries start at the group actually used,
+// including when affinity selected a later group on the first attempt.
+func (p *RetryParam) autoGroupRange() ([]string, int) {
+	groups := GetRequestAutoGroups(p.Ctx, common.GetContextKeyString(p.Ctx, constant.ContextKeyUserGroup))
+	current := common.GetContextKeyString(p.Ctx, constant.ContextKeyAutoGroup)
+	if current == "" || (p.GetRetry() == 0 && len(p.failedChannelIDs) == 0) {
+		return groups, 0
+	}
+	index := slices.Index(groups, current)
+	if index < 0 {
+		return nil, 0
+	}
+	if !common.GetContextKeyBool(p.Ctx, constant.ContextKeyTokenCrossGroupRetry) {
+		return groups[index : index+1], index
+	}
+	return groups[index:], index
+}
+
 func (p *RetryParam) selectFRTRetryChannel() (*model.Channel, string, bool, error) {
 	groups := []string{p.TokenGroup}
 	startIndex := 0
 	if p.TokenGroup == "auto" {
-		groups = GetRequestAutoGroups(p.Ctx, common.GetContextKeyString(p.Ctx, constant.ContextKeyUserGroup))
-		if index, exists := common.GetContextKey(p.Ctx, constant.ContextKeyAutoGroupIndex); exists {
-			if index, ok := index.(int); ok && index >= 0 && index < len(groups) {
-				startIndex = index
-				groups = groups[index:]
-			}
-		}
+		groups, startIndex = p.autoGroupRange()
 	}
 	for i, group := range groups {
 		candidates, err := model.GetSatisfiedChannels(group, p.ModelName, channelSelectionFilters(p.Ctx, p.RequestPath))
@@ -188,25 +189,25 @@ func (p *RetryParam) selectFRTRetryChannel() (*model.Channel, string, bool, erro
 		scope := channelAffinityFRTScopeForSelection(p.Ctx, group, p.ModelName)
 		fast, unknown, slow := channelAffinityFRTGlobalCandidates(scope, available, time.Now())
 		if chosen := channelAffinityFRTChooseLowest(fast); chosen != nil {
-			p.setFRTRetryAutoGroup(group, startIndex+i)
+			p.setRetryAutoGroup(group, startIndex+i)
 			return chosen.channel, group, true, nil
 		}
 		if len(unknown) > 0 {
 			chosen, err := chooseChannelAffinityFRTUnknown(p.Ctx, scope, candidates, unknown)
 			if chosen != nil {
-				p.setFRTRetryAutoGroup(group, startIndex+i)
+				p.setRetryAutoGroup(group, startIndex+i)
 			}
 			return chosen, group, chosen != nil, err
 		}
 		if chosen := channelAffinityFRTChooseLowest(slow); chosen != nil {
-			p.setFRTRetryAutoGroup(group, startIndex+i)
+			p.setRetryAutoGroup(group, startIndex+i)
 			return chosen.channel, group, true, nil
 		}
 	}
 	return nil, p.TokenGroup, false, nil
 }
 
-func (p *RetryParam) setFRTRetryAutoGroup(group string, index int) {
+func (p *RetryParam) setRetryAutoGroup(group string, index int) {
 	if p.TokenGroup != "auto" {
 		return
 	}
@@ -218,7 +219,10 @@ func (p *RetryParam) setFRTRetryAutoGroup(group string, index int) {
 // channel. Once a retry leaves a priority, it only moves to the immediately
 // next lower available priority; it never skips an intermediate priority.
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
-	if param != nil && len(param.failedChannelIDs) > 0 {
+	if len(param.failedChannelIDs) > 0 {
+		if param.GetRetry() > common.RetryTimes {
+			return nil, param.TokenGroup, nil
+		}
 		setting := operation_setting.GetChannelAffinitySetting()
 		if setting != nil && setting.Enabled && setting.FRTOptimizationEnabled {
 			channel, group, selected, err := param.selectFRTRetryChannel()
@@ -229,32 +233,17 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	}
 	filters := channelSelectionFilters(param.Ctx, param.RequestPath)
 	if param.TokenGroup == "auto" {
-		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
-		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
+		autoGroups, startGroupIndex := param.autoGroupRange()
 		if len(autoGroups) == 0 {
 			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
 		}
-
-		startGroupIndex := 0
-		crossGroupRetry := common.GetContextKeyBool(param.Ctx, constant.ContextKeyTokenCrossGroupRetry)
-		if lastGroupIndex, exists := common.GetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex); exists {
-			if idx, ok := lastGroupIndex.(int); ok {
-				startGroupIndex = idx
-			}
-		}
-		// A later group can still serve the model after an earlier lookup fails.
 		var lookupErr error
-		for i := startGroupIndex; i < len(autoGroups); i++ {
-			autoGroup := autoGroups[i]
-			groupRetry := param.GetRetry()
-			if i > startGroupIndex {
-				groupRetry = 0
-				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
-			}
+		var singleChannel *model.Channel
+		for i, autoGroup := range autoGroups {
 			channel, retrySelection, groupErr := param.selectRetryChannel(autoGroup, filters)
 			if !retrySelection {
 				priorityRetry, skippedPriority := param.getPriorityRetry(autoGroup)
-				if i > startGroupIndex {
+				if i > 0 {
 					priorityRetry = 0
 				}
 				channel, groupErr = model.GetRandomSatisfiedChannelSkippingPriorityAndChannels(
@@ -272,25 +261,19 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			if groupErr != nil || channel == nil {
 				logger.LogDebug(param.Ctx, "No untried channel in group %s for model %s, trying next group", autoGroup, param.ModelName)
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupRetryIndex, 0)
-				param.SetRetry(0)
-				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
 				continue
 			}
-			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, autoGroup)
-			logger.LogDebug(param.Ctx, "Auto selected group: %s", autoGroup)
-
-			if crossGroupRetry && groupRetry >= common.RetryTimes {
-				logger.LogDebug(param.Ctx, "Current group %s retries exhausted (retry=%d >= RetryTimes=%d), preparing switch to next group", autoGroup, groupRetry, common.RetryTimes)
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
-				param.SetRetry(0)
-				param.ResetRetryNextTry()
-				param.Ctx.Set(ginKeyChannelAffinityRetryOffset, 0)
-			} else {
-				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i)
+			// Prefer an untried group when cross-group retries are enabled.
+			// Retain the single-channel fallback if no other group can serve it.
+			if retrySelection && channel.Id == param.lastFailedChannelID && len(autoGroups) > 1 {
+				singleChannel = channel
+				continue
 			}
+			param.setRetryAutoGroup(autoGroup, startGroupIndex+i)
 			return channel, autoGroup, nil
+		}
+		if singleChannel != nil {
+			return singleChannel, param.lastFailedGroup, nil
 		}
 		return nil, param.TokenGroup, lookupErr
 	}

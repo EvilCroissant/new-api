@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -91,6 +92,7 @@ func createChannelSelectAutoGroupsChannel(t *testing.T, db *gorm.DB, id int, gro
 
 func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(t *testing.T) {
 	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 1
 	const modelName = "auto-groups-runtime-model"
 	createChannelSelectAutoGroupsChannel(t, db, 2101, "vip", modelName)
 	createChannelSelectAutoGroupsChannel(t, db, 2102, "default", modelName)
@@ -119,6 +121,7 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, "vip", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
 	assert.Empty(t, setting.GetAutoGroups(), "the selection must not depend on the global Auto list")
 
+	param.MarkChannelFailed(first)
 	param.IncreaseRetry()
 	second, selectedGroup, err := CacheGetRandomSatisfiedChannel(param)
 	require.NoError(t, err)
@@ -126,4 +129,54 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, 2102, second.Id)
 	assert.Equal(t, "default", selectedGroup)
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
+}
+
+func TestAutoGroupRetryBoundaries(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	common.RetryTimes = 3
+	affinity := operation_setting.GetChannelAffinitySetting()
+	original := *affinity
+	t.Cleanup(func() { *affinity = original })
+	affinity.Enabled = true
+	const single, pair = "single-group-model", "pair-group-model"
+	createChannelSelectAutoGroupsChannel(t, db, 101, "vip", single)
+	createChannelSelectAutoGroupsChannel(t, db, 102, "default", single)
+	createChannelSelectAutoGroupsChannel(t, db, 201, "vip", pair)
+	createChannelSelectAutoGroupsChannel(t, db, 202, "vip", pair)
+	createChannelSelectAutoGroupsChannel(t, db, 203, "default", pair)
+	model.InitChannelCache()
+	for _, tc := range []struct {
+		name, modelName string
+		crossGroup      bool
+		want            []string
+	}{
+		{"sole channel", single, false, []string{"vip", "vip", "vip", "vip"}},
+		{"exhausted peers", pair, false, []string{"vip", "vip"}},
+		{"shared budget", pair, true, []string{"vip", "vip", "default", "default"}},
+		{"single channel fallback", single, true, []string{"vip", "default", "default", "default"}},
+	} {
+		for _, frt := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/frt=%t", tc.name, frt), func(t *testing.T) {
+				affinity.FRTOptimizationEnabled = frt
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+				common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+				common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, tc.crossGroup)
+				param := &RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: tc.modelName, RequestPath: ctx.Request.URL.Path}
+				var groups []string
+				for ; param.GetRetry() <= common.RetryTimes; param.IncreaseRetry() {
+					ch, group, err := CacheGetRandomSatisfiedChannel(param)
+					require.NoError(t, err)
+					if ch == nil {
+						break
+					}
+					require.Equal(t, len(groups), param.GetRetry())
+					groups = append(groups, group)
+					param.MarkChannelFailed(ch)
+				}
+				assert.Equal(t, tc.want, groups)
+			})
+		}
+	}
 }

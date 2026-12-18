@@ -100,9 +100,7 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 	}, helper.WithClientDisconnectDrain())
 	info.StreamStatus.RequireTerminal()
 	if helper.RelayClientContext(c).Err() != nil {
-		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
-		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)
-		return stream.Usage, nil
+		return stream.Finish(c, info, upstreamErr)
 	}
 	if stream.hasOutput || upstreamErr == nil && writeErr == nil {
 		completeClaudeStreamUsage(c, info, stream.ClaudeResponseInfo)

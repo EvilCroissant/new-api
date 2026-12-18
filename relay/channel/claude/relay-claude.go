@@ -335,6 +335,10 @@ func recordClaudeServerToolUse(info *relaycommon.RelayInfo, serverToolUse *dto.C
 // reaches the client, retrying would splice a second message into the first.
 func (s *Stream) Finish(c *gin.Context, info *relaycommon.RelayInfo, streamErr *types.NewAPIError) (*dto.Usage, *types.NewAPIError) {
 	if c.Request != nil && helper.RelayClientContext(c).Err() != nil {
+		if streamErr != nil && !s.hasOutput {
+			types.ErrOptionWithSkipRetry()(streamErr)
+			return nil, streamErr
+		}
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		completeClaudeStreamUsage(c, info, s.ClaudeResponseInfo)
 		return s.Usage, nil

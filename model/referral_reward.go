@@ -79,6 +79,16 @@ func IssueAffiliateRewardWithTx(tx *gorm.DB, inviteeId int, sourceType string, s
 	if rewardQuota <= 0 {
 		return nil
 	}
+	// Keep a concurrent deletion from invalidating a reward after insertion.
+	// A retired inviter has no wallet to credit, but the purchase still settles.
+	var inviter User
+	err := lockForUpdate(tx).Select("id").First(&inviter, "id = ?", invitee.InviterId).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	reward := &ReferralReward{
 		InviterId:     invitee.InviterId,
 		InviteeId:     inviteeId,

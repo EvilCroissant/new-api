@@ -98,8 +98,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				return
 			}
 		}
-		if outcome := info.StreamStatus.ResponseOutcome(); outcome != "" && streamResponse.Type != "error" {
-			if outcome == string(relaycommon.ResponseOutcomeCompleted) && !sr.DownstreamUnavailable() {
+		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
+			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+			if !sr.DownstreamUnavailable() {
 				sr.Done()
 			} else {
 				sr.Stop(nil)

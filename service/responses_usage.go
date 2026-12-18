@@ -55,6 +55,9 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 				a.outputText.WriteString(relayconvert.ExtractOutputTextFromResponses(event.Response))
 			}
 		}
+		if event.Response == nil && (event.Type == "response.completed" || event.Type == "response.done") {
+			return
+		}
 		// Vendor counts are cumulative on the terminal event and replace the
 		// web_search_call items counted from output_item.done.
 		a.info.ApplyVendorToolUsage(raw)
@@ -102,7 +105,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 		a.imageCounter.Commit(a.info)
 		a.imageCommitted = true
 	}
-	if a.sawBareError && a.info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeUnknown) {
+	if a.sawBareError && !a.info.StreamStatus.ResponseFailed() {
 		a.info.StreamStatus.MarkFailed(a.bareErrorCode, "", 0)
 	}
 	if a.usage.CompletionTokens == 0 {
@@ -114,9 +117,7 @@ func (a *ResponsesUsageAccumulator) Finish() *dto.Usage {
 	// Upstream bills the prompt as soon as it starts generating, so a stream
 	// that produced any event but no usage still owes its input tokens unless
 	// upstream reported an explicit failure.
-	terminalSeen := a.info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeUnknown)
-	billsPrompt := a.usage.CompletionTokens != 0 ||
-		(a.started && !a.info.StreamStatus.ResponseFailed() && (!a.sawBareError || terminalSeen))
+	billsPrompt := a.usage.CompletionTokens != 0 || (a.started && !a.info.StreamStatus.ResponseFailed())
 	if a.usage.PromptTokens == 0 && billsPrompt {
 		a.usage.PromptTokens = a.info.GetEstimatePromptTokens()
 		a.usage.UsageSource = "local"
@@ -162,7 +163,7 @@ func ObserveResponsesOutcome(info *relaycommon.RelayInfo, event *dto.ResponsesSt
 		info.StreamStatus.MarkIncomplete(reason)
 	case event.Type == "response.cancelled" || event.Type == "response.canceled" || responseStatus == "cancelled":
 		info.StreamStatus.MarkCancelled()
-	case event.Type == "response.completed" || event.Type == "response.done" || responseStatus == "completed":
+	case (event.Type == "response.completed" || event.Type == "response.done") && event.Response != nil:
 		info.StreamStatus.MarkCompleted()
 	}
 }

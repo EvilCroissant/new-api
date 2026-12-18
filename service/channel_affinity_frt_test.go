@@ -626,6 +626,7 @@ func TestFRTRetryUpdatesAutoGroupAfterCrossGroupSelection(t *testing.T) {
 	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
 	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
 	common.SetContextKey(ctx, constant.ContextKeyAutoGroup, "vip")
+	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
 	common.SetContextKey(ctx, constant.ContextKeyAutoGroupIndex, 0)
 	assert.Empty(t, setting.GetAutoGroups())
 

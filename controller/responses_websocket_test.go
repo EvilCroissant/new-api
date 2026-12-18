@@ -1505,7 +1505,7 @@ func TestResponsesWebSocketPreRoutingRejectionsFollowHealthClassification(t *tes
 }
 
 func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
-	for _, transport := range []string{"http", "websocket"} {
+	for _, transport := range []string{"http", "websocket", "http-exhausted"} {
 		t.Run(transport, func(t *testing.T) {
 			const terminal = `{"type":"response.completed","response":{"id":"retry-ok","status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`
 			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
@@ -1532,6 +1532,11 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 				secondRequests.Add(1)
 				assert.Equal(t, http.MethodPost, r.Method)
 				assert.Equal(t, "/v1/responses", r.URL.Path)
+				if transport == "http-exhausted" {
+					w.WriteHeader(http.StatusBadGateway)
+					_, _ = fmt.Fprint(w, `{"error":{"message":"second upstream unavailable"}}`)
+					return
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", terminal)
 			}
@@ -1564,11 +1569,12 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 				service.GetPreferredChannelByAffinity(seed, "ws-billing", "default")
 				service.ClearCurrentChannelAffinityCache(seed)
 			})
-			if transport == "http" {
+			if transport != "websocket" {
 				fixture.beforeHTTPRelay = func(c *gin.Context) {
 					common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-time.Hour))
 				}
-				request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","prompt_cache_key":"retry-session-http","input":"hi","stream":true}`))
+				payload := fmt.Sprintf(`{"model":"ws-billing","prompt_cache_key":"retry-session-%s","input":"hi","stream":true}`, transport)
+				request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(payload))
 				require.NoError(t, err)
 				request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
 				request.Header.Set("Content-Type", "application/json")
@@ -1577,10 +1583,21 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 				body, err := io.ReadAll(response.Body)
 				require.NoError(t, err)
 				require.NoError(t, response.Body.Close())
-				require.Equal(t, http.StatusOK, response.StatusCode, string(body))
-				require.Contains(t, string(body), terminal)
 				<-fixture.httpDone
 				assert.EqualValues(t, 1, secondRequests.Load())
+				if transport == "http-exhausted" {
+					assert.EqualValues(t, 1, failures.Load())
+					assert.Equal(t, http.StatusBadGateway, response.StatusCode)
+					assert.Contains(t, string(body), "second upstream unavailable")
+					require.EventuallyWithT(t, func(check *assert.CollectT) {
+						var token model.Token
+						require.NoError(check, model.DB.First(&token, fixture.token.Id).Error)
+						assert.Equal(check, 3000, token.RemainQuota)
+					}, 3*time.Second, 10*time.Millisecond)
+					return
+				}
+				require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+				require.Contains(t, string(body), terminal)
 			} else {
 				require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","prompt_cache_key":"retry-session-websocket","input":"hi"}`)))
 				require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
@@ -1694,4 +1711,58 @@ func TestTaskSubmissionRetryExcludesFailuresAndPreservesLockedChannel(t *testing
 			assert.Equal(t, want, attempted)
 		})
 	}
+}
+
+func TestClaudeDisconnectedFailureRefundsBeforeOutput(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeAnthropic).Error)
+	oldDrain, oldRetries, oldLogs := constant.StreamDrainTimeout, common.RetryTimes, constant.ErrorLogEnabled
+	constant.StreamDrainTimeout, common.RetryTimes, constant.ErrorLogEnabled = 5, 2, true
+	t.Cleanup(func() {
+		constant.StreamDrainTimeout, common.RetryTimes, constant.ErrorLogEnabled = oldDrain, oldRetries, oldLogs
+	})
+	clientGone := make(chan struct{})
+	signalDisconnect := sync.OnceFunc(func() { close(clientGone) })
+	fixture.beforeHTTPRelay = func(c *gin.Context) {
+		context.AfterFunc(c.Request.Context(), signalDisconnect)
+	}
+	var hits atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, `data: {"type":"message_start","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":1000,"output_tokens":1}}}`+"\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-clientGone:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = fmt.Fprint(w, `data: {"type":"error","error":{"type":"overloaded_error","message":"Upstream overloaded"}}`+"\n\n")
+	}
+	request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hi","stream":true}`))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := (&http.Client{Timeout: 5 * time.Second}).Do(request)
+	require.NoError(t, err)
+	line, err := bufio.NewReader(response.Body).ReadString('\n')
+	require.NoError(t, response.Body.Close())
+	require.NoError(t, err)
+	require.Contains(t, line, "response.created")
+	select {
+	case <-fixture.httpDone:
+	case <-time.After(6 * time.Second):
+		t.Fatal("relay did not finish after upstream failure")
+	}
+	assert.EqualValues(t, 1, hits.Load())
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		var token model.Token
+		require.NoError(check, model.DB.First(&token, fixture.token.Id).Error)
+		assert.Equal(check, 3000, token.RemainQuota)
+	}, 3*time.Second, 10*time.Millisecond)
+	assertResponsesWSAccounting(t, fixture, nil)
+	var log model.Log
+	require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeError).Take(&log).Error)
+	assert.Contains(t, log.Other, "Upstream overloaded")
+	assert.Contains(t, log.Other, `"response_status":"failed"`)
 }

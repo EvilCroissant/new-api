@@ -755,3 +755,45 @@ func TestAzureHostedWebSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesStreamFramingAndTerminalUsage(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 5
+	t.Cleanup(func() { constant.StreamingTimeout = old })
+	const delta = `data: {"type":"response.output_text.delta","delta":"hello"}`
+	const terminal = `data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":111,"output_tokens":12,"total_tokens":123}}}`
+	for _, tc := range []struct {
+		name   string
+		prefix string
+		failed bool
+	}{
+		{"consecutive JSON lines", "data: {\"type\":\"response.created\"}\n" + delta + "\n", false},
+		{"named events without blank lines", "event: response.output_text.delta\ndata: {\"delta\":\"hello\"}\nevent: response.completed\n", false},
+		{"early completed status", `data: {"type":"response.created","response":{"status":"completed"}}` + "\n\n" + delta + "\n\n", false},
+		{"missing response object", `data: {"type":"response.completed"}` + "\n\n" + delta + "\n\n", false},
+		{"error followed by completion", `data: {"type":"error","code":"server_error","message":"overloaded"}` + "\n\n" + delta + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			info := &relaycommon.RelayInfo{IsStream: true, DisablePing: true, RelayFormat: types.RelayFormatOpenAIResponses, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"}}
+			info.SetEstimatePromptTokens(777)
+			resp := &http.Response{Body: io.NopCloser(strings.NewReader(tc.prefix + terminal + "\n\n"))}
+			usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 111, usage.PromptTokens)
+			assert.Equal(t, 12, usage.CompletionTokens)
+			assert.Equal(t, 1, strings.Count(w.Body.String(), "hello"))
+			assert.Contains(t, w.Body.String(), terminal)
+			assert.False(t, info.StreamStatus.HasErrors())
+			if tc.failed {
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				assert.Equal(t, "server_error", info.StreamStatus.OutcomeSnapshot().ErrorCode)
+			} else {
+				assert.Equal(t, "completed", info.StreamStatus.ResponseOutcome())
+			}
+		})
+	}
+}

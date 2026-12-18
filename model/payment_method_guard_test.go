@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -352,4 +353,48 @@ func TestRechargeEpayEnforcesFinalWalletQuotaLimit(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, getTopUpStatusForPaymentGuardTest(t, order.TradeNo))
 		})
 	}
+}
+
+func TestMissingInviterDoesNotBlockCredit(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, DB.AutoMigrate(&ReferralReward{}, &Redemption{}))
+	payment := operation_setting.GetPaymentSetting()
+	oldPayment, oldRate, oldUnit := *payment, common.InvitationRewardRateBps, common.QuotaPerUnit
+	t.Cleanup(func() {
+		*payment, common.InvitationRewardRateBps, common.QuotaPerUnit = oldPayment, oldRate, oldUnit
+		require.NoError(t, DB.Where("invitee_id = ?", 602).Delete(&ReferralReward{}).Error)
+	})
+	payment.ComplianceConfirmed = true
+	payment.ComplianceTermsVersion = operation_setting.CurrentComplianceTermsVersion
+	common.InvitationRewardRateBps, common.QuotaPerUnit = 1000, 500000
+	inviter := &User{Id: 601, Username: "reward-parent", AffCode: "parent"}
+	buyer := &User{Id: 602, Username: "reward-buyer", AffCode: "buyer", InviterId: inviter.Id}
+	require.NoError(t, DB.Create(inviter).Error)
+	require.NoError(t, DB.Create(buyer).Error)
+	for _, trade := range []string{"before-delete", "after-delete"} {
+		order := createEpayTestOrder(t, buyer.Id, trade, PaymentProviderEpay, common.TopUpStatusPending)
+		alreadyDone, err := RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+		require.NoError(t, err)
+		assert.False(t, alreadyDone)
+		assert.Equal(t, common.TopUpStatusSuccess, getTopUpStatusForPaymentGuardTest(t, trade))
+		alreadyDone, err = RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+		require.NoError(t, err)
+		assert.True(t, alreadyDone)
+		if trade == "before-delete" {
+			require.NoError(t, DB.First(inviter, inviter.Id).Error)
+			assert.Equal(t, 100000, inviter.AffQuota)
+			require.NoError(t, DB.Delete(inviter).Error)
+		}
+	}
+	code := &Redemption{Key: "reward-test-after-delete", Quota: 100000, Status: common.RedemptionCodeStatusEnabled}
+	require.NoError(t, code.Insert())
+	t.Cleanup(func() { require.NoError(t, DB.Unscoped().Delete(code).Error) })
+	quota, err := Redeem(code.Key, buyer.Id)
+	require.NoError(t, err)
+	assert.Equal(t, code.Quota, quota)
+	assert.Equal(t, 2100000, getUserQuotaForPaymentGuardTest(t, buyer.Id))
+	var rewards []ReferralReward
+	require.NoError(t, DB.Where("invitee_id = ?", buyer.Id).Find(&rewards).Error)
+	require.Len(t, rewards, 1)
+	assert.Equal(t, 100000, rewards[0].RewardQuota)
 }

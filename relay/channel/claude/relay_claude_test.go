@@ -219,6 +219,9 @@ data: {"message":{"model":"claude-test","usage":{"input_tokens":12}}}
 event: content_block_start
 data: {"index":0,"content_block":{"type":"text","text":"hello"}}
 
+event: content_block_delta
+data: {"index":0,"delta":{"type":"text_delta","text":"world"}}
+
 event: message_delta
 data: {"usage":{"output_tokens":6}}
 
@@ -229,10 +232,12 @@ data: {"error":{"type":"overloaded_error","message":"Upstream overloaded"}}
 	for _, tc := range []struct {
 		format    types.RelayFormat
 		failEvent string
+		delivered bool
 		handler   func(*gin.Context, *http.Response, *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError)
 	}{
-		{types.RelayFormatClaude, "content_block_start", ClaudeStreamHandler},
-		{types.RelayFormatOpenAIResponses, "response.output_text.delta", ClaudeResponsesStreamHandler},
+		{types.RelayFormatClaude, "content_block_start", false, ClaudeStreamHandler},
+		{types.RelayFormatClaude, "content_block_delta", true, ClaudeStreamHandler},
+		{types.RelayFormatOpenAIResponses, "response.output_text.delta", false, ClaudeResponsesStreamHandler},
 	} {
 		t.Run(tc.failEvent, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -243,13 +248,19 @@ data: {"error":{"type":"overloaded_error","message":"Upstream overloaded"}}
 			info := &relaycommon.RelayInfo{RelayFormat: tc.format, IsStream: true, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "claude-test"}}
 
 			usage, apiErr := tc.handler(c, &http.Response{Body: io.NopCloser(strings.NewReader(body))}, info)
+			assert.Equal(t, "Upstream overloaded", info.StreamStatus.UpstreamErrorMessage())
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.NotContains(t, writer.Body.String(), "Upstream overloaded")
+			if !tc.delivered {
+				require.NotNil(t, apiErr)
+				assert.True(t, types.IsSkipRetryError(apiErr))
+				assert.Nil(t, usage)
+				return
+			}
 			require.Nil(t, apiErr)
 			require.NotNil(t, usage)
 			assert.Equal(t, 12, usage.PromptTokens)
 			assert.Equal(t, 6, usage.CompletionTokens)
-			assert.Equal(t, "Upstream overloaded", info.StreamStatus.UpstreamErrorMessage())
-			assert.True(t, info.StreamStatus.ResponseFailed())
-			assert.NotContains(t, writer.Body.String(), "Upstream overloaded")
 		})
 	}
 }

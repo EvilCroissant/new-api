@@ -22,6 +22,7 @@ import (
 	"github.com/bytedance/gopkg/util/gopool"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -448,7 +449,20 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			for scanner.Scan() {
 				line := scanner.Text()
 				ticker.Reset(streamingTimeout)
+				// Some providers omit the blank line between independent JSON
+				// events. Split only complete objects so multi-line data stays intact.
+				if hasData && (strings.HasPrefix(line, "data:") || strings.HasPrefix(line, "event:") || line == "[DONE]") {
+					pending := strings.TrimSpace(eventData.String())
+					if pending == "[DONE]" || strings.HasSuffix(pending, "}") && gjson.Valid(pending) {
+						if !emitEvent() {
+							return
+						}
+					}
+				}
 				switch {
+				case line == "[DONE]":
+					info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+					return
 				case line == "":
 					if !emitEvent() {
 						return
