@@ -30,7 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResponsesStreamCollectsTerminalUsageAfterClientDisconnect(t *testing.T) {
+func TestResponsesStreamCollectsFailureAndUsageAfterClientDisconnect(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
 	previousPingEnabled := settings.PingIntervalEnabled
 	settings.PingIntervalEnabled = false
@@ -58,7 +58,7 @@ func TestResponsesStreamCollectsTerminalUsageAfterClientDisconnect(t *testing.T)
 		for heartbeatCount := 0; ; heartbeatCount++ {
 			select {
 			case <-terminalRelease:
-				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":17,\"output_tokens\":6,\"total_tokens\":23,\"input_tokens_details\":{\"cached_tokens\":3}}}}\n\n")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_1\",\"status\":\"failed\",\"error\":{\"code\":\"incomplete_stream\",\"message\":\"Upstream ended early\"},\"usage\":{\"input_tokens\":17,\"output_tokens\":6,\"total_tokens\":23,\"input_tokens_details\":{\"cached_tokens\":3}}}}\n\n")
 				return
 			case <-r.Context().Done():
 				return
@@ -143,7 +143,9 @@ func TestResponsesStreamCollectsTerminalUsageAfterClientDisconnect(t *testing.T)
 		assert.Equal(t, 3, relayResult.usage.PromptTokensDetails.CachedTokens)
 		require.NotNil(t, relayResult.status)
 		assert.Equal(t, relaycommon.StreamEndReasonClientGone, relayResult.status.EndReason)
-		assert.Equal(t, relaycommon.ResponseOutcomeCompleted, relayResult.status.OutcomeSnapshot().Response)
+		assert.Equal(t, relaycommon.ResponseOutcomeFailed, relayResult.status.OutcomeSnapshot().Response)
+		assert.Equal(t, "Upstream ended early", relayResult.status.UpstreamErrorMessage())
+		assert.False(t, relayResult.status.EndedWithoutEvent())
 	case <-time.After(4 * time.Second):
 		t.Fatal("gateway did not finish processing the late terminal event")
 	}

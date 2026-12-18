@@ -542,7 +542,7 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const upstreamError =
     other?.stream_status?.upstream_error_details ??
     other?.upstream_error_details
-  const typeConfig = getLogTypeConfig(props.log.type)
+  const typeConfig = getLogTypeConfig(props.log.type, other)
 
   const isViolation = isViolationFeeLog(other)
   const isRefund = props.log.type === 6

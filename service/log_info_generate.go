@@ -224,8 +224,13 @@ func appendStreamStatus(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, othe
 			}
 		}
 	}
-	if !ss.IsNormalEnd() || outcome.HasErrors || outcome.Response == relaycommon.ResponseOutcomeFailed || missingTerminal || upstreamDetails != nil {
+	emptyFailure := ss.EndedWithoutEvent()
+	if emptyFailure || !ss.IsNormalEnd() || outcome.HasErrors || outcome.Response == relaycommon.ResponseOutcomeFailed || missingTerminal || upstreamDetails != nil {
 		status = "error"
+	}
+	if emptyFailure {
+		// Charged on a channel that bills streams without output.
+		other.SetPublic("empty_failure", true)
 	}
 	streamInfo := map[string]any{
 		"status":     status,
@@ -242,7 +247,7 @@ func appendStreamStatus(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, othe
 	}
 	if diagnostics.UpstreamReadError != nil {
 		streamInfo["upstream_end_reason"] = string(relaycommon.StreamEndReasonScannerErr)
-		streamInfo["upstream_read_error"] = common.LocalLogPreview(common.MaskSensitiveInfo(diagnostics.UpstreamReadError.Error(), common.UpstreamAddresses(ctx)...))
+		streamInfo["upstream_read_error"] = common.LocalLogPreview(common.PublicErrorText(common.MaskSensitiveInfo(diagnostics.UpstreamReadError.Error(), common.UpstreamAddresses(ctx)...)))
 	}
 	if upstreamDetails != nil {
 		streamInfo["upstream_error_details"] = upstreamDetails
@@ -254,13 +259,13 @@ func appendStreamStatus(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, othe
 		streamInfo["response_status"] = string(outcome.Response)
 	}
 	if ss.EndError != nil {
-		streamInfo["end_error"] = ss.EndError.Error()
+		streamInfo["end_error"] = common.PublicError(ss.EndError).Error()
 	}
 	if ss.ErrorCount > 0 {
 		streamInfo["error_count"] = ss.ErrorCount
 		messages := make([]string, 0, len(ss.Errors))
 		for _, e := range ss.Errors {
-			messages = append(messages, e.Message)
+			messages = append(messages, common.PublicErrorText(e.Message))
 		}
 		streamInfo["errors"] = messages
 	}

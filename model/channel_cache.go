@@ -335,7 +335,7 @@ func GetRandomSatisfiedChannelAtPrioritySkippingChannels(group string, model str
 	if !common.MemoryCacheEnabled {
 		return randomSatisfiedChannelByDatabaseWeight(remaining)
 	}
-	return randomSatisfiedChannelByWeight(remaining)
+	return PickWeightedChannel(remaining)
 }
 
 // GetRandomSatisfiedChannelSkippingPriority keeps the original priority-based
@@ -505,19 +505,19 @@ func randomSatisfiedChannelAtPriority(channels []int, targetPriority int64, fail
 			targetChannels = remainingChannels
 		}
 	}
-	return randomSatisfiedChannelByWeight(targetChannels)
+	return PickWeightedChannel(targetChannels)
 }
 
-func randomSatisfiedChannelByWeight(targetChannels []*Channel) (*Channel, error) {
+// PickWeightedChannel selects among channels at the same priority. A set
+// with only zero weights is distributed uniformly.
+func PickWeightedChannel(targetChannels []*Channel) (*Channel, error) {
 	if len(targetChannels) == 0 {
-		return nil, errors.New("channel not found")
+		return nil, errors.New("no channel found")
 	}
-
-	var sumWeight = 0
+	sumWeight := 0
 	for _, channel := range targetChannels {
 		sumWeight += channel.GetWeight()
 	}
-
 	// smoothing factor and adjustment
 	smoothingFactor := 1
 	smoothingAdjustment := 0

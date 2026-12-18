@@ -120,6 +120,7 @@ func ParseUpstreamError(data, eventType string, secrets ...string) *UpstreamErro
 			break
 		}
 	}
+	details.Message = common.PublicErrorText(details.Message)
 	for _, field := range []*string{&details.Code, &details.Type, &details.Message, &details.Param} {
 		text := *field
 		for _, secret := range secrets {

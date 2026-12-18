@@ -35,6 +35,7 @@ const (
 	// time a client reading at streamMinClientRate needs for the data.
 	streamWriteTimeout  = 30 * time.Second
 	streamMinClientRate = 8 << 10 // bytes per second
+	maxNonEventText     = 2 << 10
 )
 
 func getScannerBufferSize() int {
@@ -174,6 +175,8 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	// 无条件新建 StreamStatus
 	info.StreamStatus = relaycommon.NewStreamStatus()
+	receivedBefore := info.ReceivedResponseCount
+	var nonEventText strings.Builder
 	requestContext := c.Request.Context()
 	clientContext := RelayClientContext(c)
 	canDrain := func() bool {
@@ -374,6 +377,22 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			wg.Done()
 		}()
 
+		captureNonEventText := func(line string) {
+			if info.ReceivedResponseCount != receivedBefore || nonEventText.Len() >= maxNonEventText {
+				return
+			}
+			line = strings.TrimSpace(line)
+			field, _, _ := strings.Cut(line, ":")
+			switch field {
+			case "", "event", "id", "retry":
+				return
+			}
+			if nonEventText.Len() > 0 {
+				nonEventText.WriteByte('\n')
+			}
+			nonEventText.WriteString(line[:min(len(line), maxNonEventText-nonEventText.Len())])
+		}
+
 		if cfg.drainAfterDisconnect {
 			eventType := ""
 			var eventData strings.Builder
@@ -452,6 +471,8 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					}
 					eventData.WriteString(payload)
 					hasData = true
+				default:
+					captureNonEventText(line)
 				}
 			}
 			if scanner.Err() == nil && !emitEvent() {
@@ -496,6 +517,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				data, hasDataPrefix := strings.CutPrefix(data, "data:")
 				data = strings.TrimSpace(data)
 				if !hasDataPrefix && data != "[DONE]" {
+					captureNonEventText(data)
 					continue
 				}
 				if data == "" {
@@ -573,6 +595,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 finished:
 	cleanup()
+	if info.ReceivedResponseCount == receivedBefore && clientContext.Err() == nil {
+		info.StreamStatus.MarkNoEvent(strings.ToValidUTF8(nonEventText.String(), ""), c.Writer.Size())
+	}
 	// All stream goroutines have joined. Done from a successfully delivered
 	// protocol completion can now correct a cancellation that won while its
 	// callback was still running. Bare EOF and failed writes never qualify.

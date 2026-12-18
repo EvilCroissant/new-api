@@ -361,7 +361,7 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	}))
 	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Ability{}))
 	require.NoError(t, model.LOG_DB.AutoMigrate(&model.Log{}))
-	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": 100000, "setting": `{"billing_preference":"wallet_only"}`}).Error)
+	require.NoError(t, model.DB.Model(user).Updates(map[string]any{"quota": 100000, "setting": `{"billing_preference":"wallet_only","quota_warning_enabled":false}`}).Error)
 	require.NoError(t, model.DB.Model(token).Update("remain_quota", 3000).Error)
 
 	fixture := &responsesWSBillingTest{user: user, token: token, done: make(chan struct{}), upstreamDone: make(chan struct{}), httpDone: make(chan struct{}, 1)}
@@ -878,9 +878,70 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 	}
 }
 
+func TestClaudeResponsesFailureFixedPrice(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		output bool
+		quotas []int
+	}{
+		{name: "refund after creation"},
+		{name: "charge once after output", output: true, quotas: []int{1000}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+			require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeAnthropic).Error)
+			var attempts atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
+				var token model.Token
+				if assert.NoError(t, model.DB.First(&token, fixture.token.Id).Error) {
+					assert.Equal(t, 2000, token.RemainQuota, "the fixed price is reserved before the request")
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, `data: {"type":"message_start","message":{"id":"m1","model":"claude-test","usage":{"input_tokens":12,"output_tokens":1}}}`+"\n\n")
+				if tc.output {
+					_, _ = fmt.Fprint(w, `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`+"\n\n")
+				}
+				_, _ = fmt.Fprint(w, `data: {"type":"error","error":{"type":"overloaded_error","message":"dial tcp backend.test:8080: i/o timeout"}}`+"\n\n")
+			}
+			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+			request.Header.Set("Content-Type", "application/json")
+			response, err := (&http.Client{Timeout: 3 * time.Second}).Do(request)
+			require.NoError(t, err)
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+			assert.Equal(t, int32(1), attempts.Load())
+			assert.Equal(t, 1, strings.Count(string(body), "event: error\n"))
+			assert.Equal(t, 1, strings.Count(string(body), "event: response.failed\n"))
+			assert.NotContains(t, string(body), "[DONE]")
+			assert.NotContains(t, string(body), "backend.test")
+			assert.Equal(t, 2, strings.Count(string(body), "Network connection failed or server not responding"))
+			if tc.output {
+				var log model.Log
+				require.NoError(t, model.LOG_DB.Where("token_id = ? AND type = ?", fixture.token.Id, model.LogTypeConsume).Take(&log).Error)
+				assert.NotContains(t, log.Other, "backend.test")
+				assert.Contains(t, log.Other, "Network connection failed or server not responding")
+			} else {
+				// Refund runs asynchronously and restores the token after the wallet.
+				require.EventuallyWithT(t, func(check *assert.CollectT) {
+					var token model.Token
+					require.NoError(check, model.DB.First(&token, fixture.token.Id).Error)
+					assert.Equal(check, 3000, token.RemainQuota)
+				}, 3*time.Second, 10*time.Millisecond)
+			}
+			assertResponsesWSAccounting(t, fixture, tc.quotas)
+		})
+	}
+}
+
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these
 // entry-point regressions against isolated real MySQL/PostgreSQL databases.
 func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
+	require.NoError(t, i18n.Init())
 	for _, transport := range []string{"websocket", "http-sse"} {
 		for _, tc := range []struct {
 			name, expression, terminal string
@@ -1454,7 +1515,10 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 				assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(terminal)))
 				_, _, _ = ws.ReadMessage()
 			}, terminal)
-			common.RedisEnabled = false // Keep affinity caches independent of fixture Redis clients.
+			// This fixture uses local affinity. Avoid scheduling Redis metrics work
+			// that would outlive the test's Redis settings.
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+			common.RedisEnabled = false
 			previousRetries := common.RetryTimes
 			common.RetryTimes = 2
 			t.Cleanup(func() { common.RetryTimes = previousRetries })
@@ -1463,7 +1527,14 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 			t.Cleanup(func() { *affinity = previousAffinity })
 			affinity.Enabled, affinity.OptimizationEnabled, affinity.FRTOptimizationEnabled = true, false, false
 			affinity.Rules = []operation_setting.ChannelAffinityRule{{Name: "retry", ModelRegex: []string{".*"}, KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "gjson", Path: "prompt_cache_key"}}}}
-			var failures atomic.Int32
+			var failures, secondRequests atomic.Int32
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+				secondRequests.Add(1)
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/v1/responses", r.URL.Path)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", terminal)
+			}
 			failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				failures.Add(1)
 				w.WriteHeader(http.StatusBadGateway)
@@ -1476,6 +1547,10 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 			bad.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
 			require.NoError(t, model.DB.Create(bad).Error)
 			require.NoError(t, bad.AddAbilities(model.DB))
+			t.Cleanup(func() {
+				require.NoError(t, model.DB.Where("channel_id = ?", bad.Id).Delete(&model.Ability{}).Error)
+				require.NoError(t, model.DB.Delete(bad).Error)
+			})
 			require.NoError(t, model.DB.Model(fixture.channel).Update("priority", 10).Error)
 			require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", fixture.channel.Id).Update("priority", 10).Error)
 			seed, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -1484,7 +1559,11 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 			require.False(t, found)
 			seed.Set("channel_id", bad.Id)
 			service.RecordChannelAffinity(seed, bad.Id)
-			t.Cleanup(func() { service.ClearCurrentChannelAffinityCache(seed) })
+			t.Cleanup(func() {
+				// Deletion compares against the latest binding, which can change on retry.
+				service.GetPreferredChannelByAffinity(seed, "ws-billing", "default")
+				service.ClearCurrentChannelAffinityCache(seed)
+			})
 			if transport == "http" {
 				fixture.beforeHTTPRelay = func(c *gin.Context) {
 					common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-time.Hour))
@@ -1501,6 +1580,7 @@ func TestResponsesRelayRetryExcludesFailedChannel(t *testing.T) {
 				require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 				require.Contains(t, string(body), terminal)
 				<-fixture.httpDone
+				assert.EqualValues(t, 1, secondRequests.Load())
 			} else {
 				require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","prompt_cache_key":"retry-session-websocket","input":"hi"}`)))
 				require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
