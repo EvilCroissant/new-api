@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -1027,6 +1028,16 @@ func TestGeminiHandlersCountGroundingQueries(t *testing.T) {
 	}
 }
 
+type geminiStreamCloseSignal struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (s geminiStreamCloseSignal) Close() error {
+	close(s.closed)
+	return nil
+}
+
 func TestNativeImageQuotaAtSettlement(t *testing.T) {
 	previous := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -1076,6 +1087,44 @@ func TestNativeImageQuotaAtSettlement(t *testing.T) {
 			assert.Equal(t, tc.want, cost)
 			assert.Equal(t, tc.reserved, info.RequestedImageCount())
 			assert.Contains(t, w.Body.String(), "inlineData")
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		first    string
+		reserved int
+		want     int
+	}{
+		{"disconnect keeps reservation after buffered DONE", frame, 3, 15000},
+		{"disconnect charges additional images already seen", mixed, 1, 15000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1beta/models/test:streamGenerateContent", nil)
+			info := &relaycommon.RelayInfo{
+				RelayMode: relaymode.RelayModeGemini, IsStream: true,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+					QuotaPerUnit: 500000, GroupRatio: 1, EstimatedImageCount: new(tc.reserved),
+				},
+			}
+			body := "data: " + tc.first + "\n\n" + single + single + "data: [DONE]\n\n"
+			closed := make(chan struct{})
+			resp := &http.Response{Body: geminiStreamCloseSignal{strings.NewReader(body), closed}}
+			_, apiErr := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse) bool {
+				<-closed
+				cancel()
+				return false
+			})
+			require.Nil(t, apiErr)
+			require.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+			ok, cost, _ := service.TryTieredSettle(info, billingexpr.TokenParams{})
+			require.True(t, ok)
+			assert.Equal(t, tc.want, cost)
 		})
 	}
 
